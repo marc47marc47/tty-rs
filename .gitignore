@@ -1,0 +1,14 @@
+/target/
+/bin/*
+!/bin/.gitkeep
+/etc/settings.json
+/etc/settings.json.*.tmp
+/tmp/*
+!/tmp/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/data/*
+!/data/.gitkeep
+/tty-rs.exe
+/tty-rs
+/tty-rs.app/
