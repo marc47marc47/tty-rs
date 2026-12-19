@@ -70,7 +70,7 @@ cargo run --locked --bin serial-assistant-rust -- --preview
 - 舊 SSCOM INI 多指令匯入，保留非 ASCII 舊內容的原始位元組，以 HEX 避免誤轉碼。
 - 首次使用且沒有本機設定時，相容讀取先前 LocalAppData 中的 Rust JSON／C# XML 設定，之後存入 `etc/settings.json`。
 
-UDP 單次指令最多 65,507 位元組；檔案分塊成多個 datagram。TCP 的每批接收資料不代表遠端應用層訊框邊界。
+UDP 單次指令的應用程式上限為 65,507 位元組，作業系統／網路設定可能有更低限制；檔案分塊成多個 datagram。TCP 的每批接收資料不代表遠端應用層訊框邊界。
 
 ## MCP 即時診斷
 

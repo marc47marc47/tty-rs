@@ -221,7 +221,9 @@ mod tests {
         let mut bytes = [0u8; 100];
         let (n, from) = peer.recv_from(&mut bytes).unwrap();
         assert_eq!(&bytes[..n], &[0, 255, 13, 10]);
-        let payload = vec![0xab; 20_000];
+        // Exceed the old 8192-byte read buffer while staying below macOS's
+        // default 9216-byte UDP datagram limit.
+        let payload = vec![0xab; 9_000];
         peer.send_to(&payload, from).unwrap();
         assert_eq!(receive(&mut transport, payload.len()), payload);
     }
