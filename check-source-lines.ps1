@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.rs' -File -Recurse)
 $sources += @(Get-Item -LiteralPath (Join-Path $PSScriptRoot 'build.rs'))
-$sources += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'test') -Filter '*.py' -File -Recurse)
+$sources += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'test') -File -Recurse | Where-Object { $_.Extension -in '.py', '.ps1' })
 $sources += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'assets') -Filter '*.html' -File)
 $sources += @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Extension -in '.sh', '.ps1' -or $_.Name -eq 'setenv.app' })
 foreach ($source in $sources) {

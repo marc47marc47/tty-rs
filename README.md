@@ -118,3 +118,5 @@ python test/package-smoke.py tmp/tty-rs-0.1.0-windows-x86_64.tar.gz
 圖示由內建 image_gen 製作，原始生成規格在 `assets/icon-prompt.txt`。Windows 可執行檔內嵌 ICO、egui／WebView 使用相同圖示；macOS 封裝產生 ICNS。
 
 本專案是通用通訊工具，未加入 PalmSens 診斷、量測或 MethodSCRIPT 指令產生邏輯。
+
+PuTTY 0.85 的來源分層、授權與 SSH／終端整合規劃，見 [Rust 重寫與整合評估](docs/putty-rust-integration.md)。此文件為可行性分析，現有發行版尚未加入 SSH。
