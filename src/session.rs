@@ -114,6 +114,9 @@ impl Session {
             Command::Resize { columns: 0, .. } | Command::Resize { rows: 0, .. } => {
                 Err(Error::Unsupported)
             }
+            Command::Resize { columns, rows } if *columns > 300 || *rows > 200 => {
+                Err(Error::Unsupported)
+            }
             Command::TerminalInput(data) | Command::RawFrame(data) if data.len() > 8192 => {
                 Err(Error::FrameTooLarge)
             }
@@ -125,7 +128,8 @@ impl Session {
 #[derive(Default)]
 pub struct Manager {
     next_id: u64,
-    sessions: BTreeMap<SessionId, Session>,
+    pub(crate) sessions: BTreeMap<SessionId, Session>,
+    pub(crate) prompts: crate::session_prompt::Prompts,
     selected: Option<SessionId>,
 }
 
@@ -192,9 +196,11 @@ impl Manager {
         session.received = 0;
         session.sent = 0;
         session.exit_code = None;
+        self.prompts.invalidate(id);
         Ok(session.identity)
     }
     pub fn close(&mut self, id: SessionId) -> Result<(), Error> {
+        self.prompts.invalidate(id);
         let session = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
         session.cancellation.cancel();
         if !matches!(session.state, State::Closed | State::Failed) {
@@ -216,6 +222,7 @@ impl Manager {
         }
         session.cancellation.cancel();
         self.sessions.remove(&id);
+        self.prompts.invalidate(id);
         if self.selected == Some(id) {
             self.selected = self.sessions.keys().next().copied();
         }
@@ -235,6 +242,10 @@ impl Manager {
                     return Err(Error::InvalidTransition);
                 }
                 session.state = next;
+                if matches!(next, State::Closed | State::Failed) {
+                    session.cancellation.cancel();
+                    self.prompts.invalidate(envelope.identity.session);
+                }
             }
             Event::Received(data) => {
                 if session.state != State::Ready {

@@ -10,10 +10,16 @@ mod port;
 #[path = "portable_port.rs"]
 mod port;
 mod settings;
+#[cfg(test)]
+#[path = "../test/support/ssh.rs"]
+mod ssh_fixture;
+mod terminal_view;
 mod transport;
 mod ui;
 mod wave;
 mod worker;
+mod workspace;
+mod workspace_ui;
 
 fn main() -> eframe::Result {
     if std::env::args().any(|arg| arg == "--mcp") {

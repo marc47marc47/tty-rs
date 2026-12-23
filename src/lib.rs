@@ -1,6 +1,12 @@
 pub mod http;
 pub mod layout;
+pub mod profiles;
 pub mod protocol;
 pub mod runtime;
 pub mod session;
 pub mod session_mailbox;
+pub mod session_prompt;
+pub mod ssh_client;
+pub mod ssh_trust;
+pub mod storage;
+pub mod terminal;

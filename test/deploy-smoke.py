@@ -38,9 +38,10 @@ assert isinstance(state["connected"], bool)
 assert isinstance(get("/api/logs")["log"], str)
 assert rpc("initialize")["result"]["serverInfo"]["name"] == "tty-rs"
 tools = rpc("tools/list")["result"]["tools"]
-assert len(tools) == 4
+assert {"get_status", "get_logs", "list_ports", "get_receive_history", "list_sessions", "get_session_status"} <= {tool["name"] for tool in tools}
 for tool in tools:
-    result = rpc("tools/call", {"name": tool["name"], "arguments": {}})
+    arguments = {"session_id": state["sessions"][0]["id"]} if tool["name"] == "get_session_status" else {}
+    result = rpc("tools/call", {"name": tool["name"], "arguments": arguments})
     assert not result["result"].get("isError"), result
     assert tool["annotations"]["readOnlyHint"]
-print("PASS: live health, state, log, MCP lifecycle and all 4 tools")
+print("PASS: live health, state, log, MCP lifecycle and all session tools")

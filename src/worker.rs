@@ -14,6 +14,7 @@ use std::{
 
 pub enum Command {
     Write(Vec<u8>),
+    TerminalReply(Vec<u8>),
     File(PathBuf, u64),
     StopFile,
     Signals(bool, bool),
@@ -108,8 +109,10 @@ fn transmit(
         if count == 0 {
             return Err("寫入逾時：請檢查流量控制與連線。".into());
         }
-        if !emit(events, Event::Sent(data[at..at + count].to_vec()), stop) {
-            return Ok(());
+        for chunk in data[at..at + count].chunks(8192) {
+            if !emit(events, Event::Sent(chunk.to_vec()), stop) {
+                return Ok(());
+            }
         }
         at += count;
         progress = Instant::now();
@@ -145,6 +148,7 @@ fn run(
                         break;
                     }
                 }
+                Command::TerminalReply(bytes) => transmit(&mut port, &bytes, events, stop)?,
                 Command::File(path, generation) => {
                     file = Some((File::open(path).map_err(|e| e.to_string())?, generation));
                 }
@@ -166,8 +170,10 @@ fn run(
                 break;
             }
         }
-        if count > 0 && !emit(events, Event::Received(incoming[..count].to_vec()), stop) {
-            break;
+        for chunk in incoming[..count].chunks(8192) {
+            if !emit(events, Event::Received(chunk.to_vec()), stop) {
+                return Ok(());
+            }
         }
         // Also surfaces line errors and unplugged devices while idle.
         let empty = port.output_empty().map_err(|e| e.to_string())?;

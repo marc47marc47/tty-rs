@@ -14,6 +14,7 @@ use std::{
 };
 
 pub struct App {
+    pub workspace: crate::workspace::Workspace,
     pub settings: Settings,
     pub ports: Vec<String>,
     pub worker: Option<Worker>,
@@ -68,11 +69,12 @@ impl App {
                 .font_data
                 .insert("jhenghei".into(), egui::FontData::from_owned(bytes).into());
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .insert(0, "jhenghei".into());
+                let fallbacks = fonts.families.entry(family.clone()).or_default();
+                if family == egui::FontFamily::Monospace {
+                    fallbacks.push("jhenghei".into());
+                } else {
+                    fallbacks.insert(0, "jhenghei".into());
+                }
             }
             cc.egui_ctx.set_fonts(fonts);
         }
@@ -97,6 +99,7 @@ impl App {
             }
         };
         let mut app = Self {
+            workspace: crate::workspace::Workspace::default(),
             monitor: None,
             settings,
             ports: vec![],
@@ -158,12 +161,20 @@ impl App {
             self.disconnect();
         } else {
             self.decoder.reset();
+            let kind = match self.settings.mode.as_str() {
+                "TCP Client" => serial_assistant_rust::session::Kind::TcpClient,
+                "TCP Server" => serial_assistant_rust::session::Kind::TcpServer,
+                "UDP" => serial_assistant_rust::session::Kind::Udp,
+                _ => serial_assistant_rust::session::Kind::Serial,
+            };
+            self.workspace.raw_begin(kind);
             self.status = "正在開啟串列埠…".into();
             self.worker = Some(Worker::start(self.settings.clone()));
         }
     }
 
     fn disconnect(&mut self) {
+        self.workspace.raw_close();
         if !self.preview {
             crate::layout::log("Connection closed; sending stopped");
         }
@@ -403,7 +414,7 @@ impl App {
 
     pub fn poll(&mut self) {
         // A finite budget keeps rendering responsive at high receive rates.
-        for _ in 0..256 {
+        for _ in 0..4 {
             let Some(worker) = &self.worker else {
                 break;
             };
@@ -418,6 +429,8 @@ impl App {
             };
             match event {
                 Event::Opened => {
+                    self.workspace
+                        .raw_state(serial_assistant_rust::session::State::Ready);
                     crate::layout::log(&format!(
                         "Connection opened: {} {}",
                         self.settings.mode, self.settings.port
@@ -430,6 +443,8 @@ impl App {
                     };
                 }
                 Event::Waiting => {
+                    self.workspace
+                        .raw_state(serial_assistant_rust::session::State::Listening);
                     crate::layout::log("TCP server waiting for a client");
                     self.connected = false;
                     self.schedule = None;
@@ -439,6 +454,12 @@ impl App {
                     self.status = format!("TCP Server {} 等待連線", self.settings.local_address);
                 }
                 Event::Received(bytes) => {
+                    let replies = self.workspace.raw_data(&bytes);
+                    if !replies.is_empty() && self.schedule.is_none() && !self.file_sending {
+                        self.command(Command::TerminalReply(
+                            replies.into_iter().flatten().collect(),
+                        ));
+                    }
                     self.received += bytes.len() as u64;
                     self.wave.history.add(&bytes);
                     self.trace_data("接收", &bytes);
@@ -459,6 +480,13 @@ impl App {
                     codec::append_bounded(&mut self.output, &text, 900_000);
                 }
                 Event::Sent(bytes) => {
+                    let _ =
+                        self.workspace
+                            .manager
+                            .apply(serial_assistant_rust::session::Envelope {
+                                identity: self.workspace.raw,
+                                event: serial_assistant_rust::session::Event::Sent(bytes.len()),
+                            });
                     self.transmitted += bytes.len() as u64;
                     self.trace_data("發送", &bytes);
                 }
@@ -508,6 +536,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
+        self.workspace.poll();
         if let Some(monitor) = &self.monitor {
             use std::sync::atomic::Ordering;
             if monitor.shared.show.swap(false, Ordering::Relaxed) {
@@ -515,7 +544,7 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             if monitor.shared.shutdown.swap(false, Ordering::Relaxed) {
-                match self.settings.write() {
+                match self.settings.write().and_then(|()| self.workspace.save()) {
                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     Err(e) => crate::layout::log(&format!("Shutdown settings error: {e}")),
                 }
@@ -531,6 +560,7 @@ impl eframe::App for App {
                 .collect();
             monitor.publish(serde_json::json!({
                 "program":"tty-rs", "updated_at":Local::now().to_rfc3339(),
+                "sessions":self.workspace.snapshots(self.error.as_deref()),
                 "status":self.status, "connected":self.connected, "mode":self.settings.mode,
                 "port":self.settings.port, "baud":self.settings.baud, "ports":self.ports,
                 "received":self.received, "transmitted":self.transmitted,
@@ -550,7 +580,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.preview
             && !self.skip_save
-            && let Err(e) = self.settings.write()
+            && let Err(e) = self.settings.write().and_then(|()| self.workspace.save())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.fail(format!("無法儲存設定：{e}"));
@@ -568,3 +598,7 @@ impl eframe::App for App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

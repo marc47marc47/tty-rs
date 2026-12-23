@@ -12,6 +12,10 @@ serde_json = "1"
 quick-xml = { version = "0.41", features = ["serialize"] }
 encoding_rs = "0.8"
 chrono = "0.4"
+zeroize = "=1.9.2"
+russh = "=0.65.4"
+vt100 = "=0.18.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util"] }
 rfd = "0.17"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 tao = { version = "0.37", optional = true }
@@ -30,6 +34,9 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 [features]
 webview = ["dep:tao", "dep:wry"]
 
+[dev-dependencies]
+rand = "0.10"
+
 [[bin]]
 name = "tty-rs"
 path = "src/launcher.rs"
@@ -42,3 +49,15 @@ path = "src/main.rs"
 [profile.release]
 lto = "thin"
 strip = true
+
+[[test]]
+name = "ssh_integration"
+path = "test/ssh_integration.rs"
+
+[[test]]
+name = "session_contract"
+path = "test/session_contract.rs"
+
+[[test]]
+name = "openssh_interop"
+path = "test/openssh_interop.rs"

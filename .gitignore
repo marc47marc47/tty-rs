@@ -2,6 +2,10 @@
 /bin/*
 !/bin/.gitkeep
 /etc/settings.json
+/etc/sessions.json
+/etc/sessions.tmp.*
+/etc/ssh_known_hosts
+/etc/ssh_known_hosts.tmp.*
 /etc/settings.json.*.tmp
 /tmp/*
 !/tmp/.gitkeep

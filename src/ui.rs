@@ -236,15 +236,24 @@ pub fn render(app: &mut App, ui: &mut Ui) {
         });
     egui::CentralPanel::default().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            for (i, name) in ["接收", "多條指令", "資料波形", "收發檢視"]
-                .iter()
-                .enumerate()
+            for (i, name) in [
+                "接收",
+                "多條指令",
+                "資料波形",
+                "收發檢視",
+                "SSH 終端",
+                "串口／TCP 終端",
+            ]
+            .iter()
+            .enumerate()
             {
                 ui.selectable_value(&mut app.tab, i, *name);
             }
         });
         ui.separator();
         match app.tab {
+            4 => crate::workspace_ui::ssh(&mut app.workspace, ui),
+            5 => crate::workspace_ui::raw(app, ui),
             1 => presets(app, ui),
             2 => app.wave.ui(ui),
             3 => {
@@ -293,9 +302,10 @@ pub fn render(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
+    if app.tab < 4 && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
         app.send_draft();
     }
+    crate::workspace_ui::prompts(&mut app.workspace, ui.ctx());
     if let Some(error) = app.error.clone() {
         egui::Window::new("操作未完成")
             .collapsible(false)

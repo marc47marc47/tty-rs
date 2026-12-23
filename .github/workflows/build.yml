@@ -14,10 +14,14 @@ jobs:
           components: rustfmt, clippy
       - name: Linux native libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk openssh-server
       - run: cargo fmt --check
       - run: cargo test --locked --features webview
       - run: cargo clippy --locked --features webview --all-targets -- -D warnings
+      - name: Independent OpenSSH interoperability
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash test/openssh-interop.sh
       - name: Build
         shell: bash
         run: bash ./build.sh
