@@ -42,7 +42,10 @@ impl Profile {
             || self.user.len() > 128
             || self.name.len() > 256
             || self.key_path.len() > 4096
-            || self.host.contains(['\r', '\n', ' ', '\t', '/'])
+            || self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | ','))
             || self.port == 0
             || self.user.is_empty()
         {
@@ -287,8 +290,9 @@ async fn run(
         result
     } else {
         let key_path = profile.key_path.clone();
-        let key = tokio::task::spawn_blocking(move || {
-            if std::fs::metadata(&key_path).map_err(|_| ())?.len() > 1024 * 1024 {
+        let loading = tokio::task::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&key_path).map_err(|_| ())?;
+            if !metadata.is_file() || metadata.len() > 1024 * 1024 {
                 return Err(());
             }
             russh::keys::load_secret_key(
@@ -300,13 +304,15 @@ async fn run(
                 },
             )
             .map_err(|_| ())
-        })
-        .await
-        .map_err(|_| "金鑰讀取工作失敗")?
-        .map_err(|_| "無法讀取私鑰，或 passphrase 不正確")?;
-        let hash = session
-            .best_supported_rsa_hash()
+        });
+        let key = tokio::time::timeout(Duration::from_secs(15), loading)
             .await
+            .map_err(|_| "金鑰讀取逾時")?
+            .map_err(|_| "金鑰讀取工作失敗")?
+            .map_err(|_| "無法讀取私鑰，或 passphrase 不正確")?;
+        let hash = tokio::time::timeout(Duration::from_secs(15), session.best_supported_rsa_hash())
+            .await
+            .map_err(|_| "伺服器驗證能力查詢逾時")?
             .map_err(|_| "無法取得伺服器驗證能力")?
             .flatten();
         tokio::time::timeout(
@@ -357,7 +363,7 @@ async fn run(
             Some(Command::TerminalInput(data)) if data.len()<=8192=>{
                     for chunk in data.chunks(8192) { channel.data(chunk).await.map_err(|_|"SSH 寫入失敗")?; emit(events,identity,Event::Sent(chunk.len())).await.map_err(|_|"連線已取消")?; }
                 }
-                Some(Command::Resize {columns,rows}) if columns>0 && rows>0=>{ channel.window_change(columns.into(),rows.into(),0,0).await.map_err(|_|"SSH 尺寸更新失敗")?; }
+                Some(Command::Resize {columns,rows}) if (1..=300).contains(&columns) && (1..=200).contains(&rows)=>{ channel.window_change(columns.into(),rows.into(),0,0).await.map_err(|_|"SSH 尺寸更新失敗")?; }
                 None=>break,
                 _=>return Err("SSH 不接受原始訊框或串口訊號操作。".into()),
             },

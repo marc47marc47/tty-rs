@@ -169,71 +169,77 @@ pub fn render(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    egui::Panel::bottom("send")
-        .resizable(true)
-        .default_size(235.0)
-        .min_size(180.0)
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("send_scroll")
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong("發送內容");
-                        ui.label("Ctrl + Enter 發送");
-                        ui.checkbox(&mut app.settings.tx_hex, "HEX 發送");
-                        ui.checkbox(&mut app.settings.crlf, "附加 CRLF（文字）");
-                    });
-                    ui.add_sized(
-                        [ui.available_width(), 75.0],
-                        TextEdit::multiline(&mut app.settings.draft).code_editor(),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                app.connected && !app.busy && !app.file_sending,
-                                egui::Button::new("發送"),
-                            )
-                            .clicked()
-                        {
-                            app.send_draft();
-                        }
-                        ui.label("間隔（毫秒）");
-                        ui.add(DragValue::new(&mut app.settings.interval).range(10..=3_600_000));
-                        if ui.button("定時發送").clicked() {
-                            app.start_schedule(false);
-                        }
-                        if ui.button("發送檔案").clicked() {
-                            app.send_file();
-                        }
-                        if ui.button("停止發送").clicked() {
-                            app.stop_sending();
-                        }
-                        if ui.button("清除輸入").clicked() {
-                            app.settings.draft.clear();
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("附加校驗");
-                        let names = ["無", "Modbus CRC16", "累加和補數", "異或和"];
-                        ComboBox::from_id_salt("checksum")
-                            .selected_text(names[app.settings.checksum])
-                            .show_ui(ui, |ui| {
-                                for (i, name) in names.iter().enumerate() {
-                                    ui.selectable_value(&mut app.settings.checksum, i, *name);
-                                }
-                            });
-                        ui.label("起始位元組（從 1 起算）");
-                        ui.add(
-                            DragValue::new(&mut app.settings.checksum_first).range(1..=1_000_000),
+    if app.tab < 4 {
+        egui::Panel::bottom("send")
+            .resizable(true)
+            .default_size(235.0)
+            .min_size(180.0)
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("send_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("發送內容");
+                            ui.label("Ctrl + Enter 發送");
+                            ui.checkbox(&mut app.settings.tx_hex, "HEX 發送");
+                            ui.checkbox(&mut app.settings.crlf, "附加 CRLF（文字）");
+                        });
+                        ui.add_sized(
+                            [ui.available_width(), 75.0],
+                            TextEdit::multiline(&mut app.settings.draft).code_editor(),
                         );
-                        ui.label("排除尾端位元組");
-                        ui.add(
-                            DragValue::new(&mut app.settings.checksum_trailer).range(0..=1_000_000),
-                        );
-                        ui.label(&app.checksum_result);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    app.connected && !app.busy && !app.file_sending,
+                                    egui::Button::new("發送"),
+                                )
+                                .clicked()
+                            {
+                                app.send_draft();
+                            }
+                            ui.label("間隔（毫秒）");
+                            ui.add(
+                                DragValue::new(&mut app.settings.interval).range(10..=3_600_000),
+                            );
+                            if ui.button("定時發送").clicked() {
+                                app.start_schedule(false);
+                            }
+                            if ui.button("發送檔案").clicked() {
+                                app.send_file();
+                            }
+                            if ui.button("停止發送").clicked() {
+                                app.stop_sending();
+                            }
+                            if ui.button("清除輸入").clicked() {
+                                app.settings.draft.clear();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("附加校驗");
+                            let names = ["無", "Modbus CRC16", "累加和補數", "異或和"];
+                            ComboBox::from_id_salt("checksum")
+                                .selected_text(names[app.settings.checksum])
+                                .show_ui(ui, |ui| {
+                                    for (i, name) in names.iter().enumerate() {
+                                        ui.selectable_value(&mut app.settings.checksum, i, *name);
+                                    }
+                                });
+                            ui.label("起始位元組（從 1 起算）");
+                            ui.add(
+                                DragValue::new(&mut app.settings.checksum_first)
+                                    .range(1..=1_000_000),
+                            );
+                            ui.label("排除尾端位元組");
+                            ui.add(
+                                DragValue::new(&mut app.settings.checksum_trailer)
+                                    .range(0..=1_000_000),
+                            );
+                            ui.label(&app.checksum_result);
+                        });
                     });
-                });
-        });
+            });
+    }
     egui::CentralPanel::default().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, name) in [
@@ -302,7 +308,10 @@ pub fn render(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    if app.tab < 4 && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
+    if app.tab < 4
+        && !app.workspace.tabs.iter().any(|t| t.pending.is_some())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
+    {
         app.send_draft();
     }
     crate::workspace_ui::prompts(&mut app.workspace, ui.ctx());

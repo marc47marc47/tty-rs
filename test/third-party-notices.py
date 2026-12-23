@@ -5,7 +5,6 @@ No source code, credentials, registry paths or developer paths enter the package
 """
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +23,8 @@ def collect(destination):
         if not package["license"] and not package["license_file"]:
             raise RuntimeError(f"Missing license declaration: {package['name']}")
         source = Path(package["manifest_path"]).parent
+        if not source.is_dir():
+            raise RuntimeError("Cargo source paths are unavailable; use native Windows Python on Windows (TTY_RS_PYTHON).")
         target = destination / f"{package['name']}-{package['version']}"
         texts = []
         for path in source.rglob("*"):

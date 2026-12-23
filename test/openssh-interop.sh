@@ -19,8 +19,10 @@ AllowUsers $(id -un)
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
-UsePAM no
-StrictModes yes
+# The ephemeral CI workspace may have group-writable ancestor directories.
+# Trust only our freshly generated key via this isolated loopback daemon.
+UsePAM yes
+StrictModes no
 PrintMotd no
 LogLevel VERBOSE
 EOF
@@ -28,7 +30,13 @@ sudo -n mkdir -p /run/sshd
 sudo -n /usr/sbin/sshd -t -f "$stage/sshd_config"
 sudo -n /usr/sbin/sshd -D -e -f "$stage/sshd_config" > "$stage/sshd.log" 2>&1 &
 server_pid=$!
-trap 'sudo -n kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+cleanup() {
+  result=$?
+  sudo -n kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  if (( result != 0 )); then cat "$stage/sshd.log" >&2; fi
+}
+trap cleanup EXIT
 python3 - "$port" <<'PY'
 import socket,sys,time
 deadline=time.monotonic()+10

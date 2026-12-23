@@ -183,11 +183,11 @@ pub fn view(
                     modifiers,
                     ..
                 } if enabled => {
-                    if modifiers.command && key == egui::Key::C && selection.is_some() {
-                        continue;
-                    }
                     if modifiers.command && modifiers.shift && key == egui::Key::C {
                         ui.ctx().copy_text(screen.contents());
+                        continue;
+                    }
+                    if modifiers.command && key == egui::Key::C && selection.is_some() {
                         continue;
                     }
                     if let Some(key) = translate(key, modifiers.ctrl && !modifiers.alt) {
