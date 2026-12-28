@@ -14,7 +14,7 @@ jobs:
           components: rustfmt, clippy
       - name: Linux native libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk openssh-server
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk openssh-server xvfb lrzsz
       - run: cargo fmt --check
       - run: cargo test --locked --features webview
       - run: cargo clippy --locked --features webview --all-targets -- -D warnings
@@ -22,12 +22,20 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: bash test/openssh-interop.sh
+      - name: Independent lrzsz (rz/sz) interoperability
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo test --locked --features webview --test zmodem_lrzsz -- --ignored --nocapture
       - name: Build
         shell: bash
         run: bash ./build.sh
       - name: Package
         shell: bash
         run: bash ./pack-release.sh --no-build
+      - name: Extracted Linux package deployment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: xvfb-run -a env GDK_BACKEND=x11 python3 test/package-smoke.py tmp/tty-rs-0.1.0-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: tty-rs-${{ runner.os }}-${{ runner.arch }}

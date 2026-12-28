@@ -1,12 +1,19 @@
 use serial_assistant_rust::{
     session::{Command, Envelope, Event, Identity, Kind, Manager, State},
     session_prompt::{Answer, Ticket},
-    ssh_client::{self, Connection, Notice, Profile},
+    ssh_client::{self, Connection, Notice, Profile, Wake},
     terminal::Terminal,
 };
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
+
+/// Per-connection work done by one poll: notices, received bytes, and `poll_time`.
+pub const POLL_NOTICES: usize = 64;
+pub const POLL_BYTES: usize = 256 * 1024;
 
 pub struct Pending {
     pub ticket: Ticket,
@@ -21,6 +28,12 @@ pub struct Tab {
     pub connection: Option<Connection>,
     pub pending: Option<Pending>,
     pub error: Option<String>,
+    /// A ZMODEM transfer offered by or running with the remote side.
+    pub transfer: Option<crate::transfer_ui::TransferState>,
+    /// Outcome of the last transfer, shown in the status line.
+    pub notice: Option<String>,
+    /// The same outcome as counts, for diagnostics.
+    pub last_transfer: Option<crate::transfer_ui::Finished>,
 }
 pub struct Workspace {
     pub saved: Vec<Profile>,
@@ -33,6 +46,12 @@ pub struct Workspace {
     pub raw_terminal: Terminal,
     pub raw_terminal_enabled: bool,
     pub(crate) known_hosts: PathBuf,
+    /// Repaint request invoked by SSH workers; absent in headless use.
+    pub wake: Option<Wake>,
+    /// The "new SSH connection" window is shown.
+    pub form_open: bool,
+    /// Time budget per connection and poll; a field so tests are machine independent.
+    pub poll_time: Duration,
     runtime: Option<tokio::runtime::Runtime>,
 }
 impl Default for Workspace {
@@ -62,6 +81,9 @@ impl Default for Workspace {
             raw_terminal: Terminal::default(),
             raw_terminal_enabled: false,
             known_hosts: serial_assistant_rust::layout::root().join("etc/ssh_known_hosts"),
+            wake: None,
+            form_open: true,
+            poll_time: Duration::from_millis(4),
             runtime,
         }
     }
@@ -79,6 +101,44 @@ impl Drop for Workspace {
     }
 }
 impl Workspace {
+    /// Offline SSH tab with marked synthetic content, for the --check-ui renderer check.
+    pub fn fixture_tab(&mut self) {
+        let Ok(identity) = self.manager.create(Kind::Ssh) else {
+            return;
+        };
+        let mut terminal = Terminal::default();
+        let _ = terminal.process(b"\x1b[2J\x1b[H\x1b[32mRENDER FIXTURE - NO CONNECTION\x1b[0m\r\n");
+        self.tabs.push(Tab {
+            identity,
+            profile: Profile {
+                user: "demo".into(),
+                host: "fixture".into(),
+                ..Default::default()
+            },
+            terminal,
+            connection: None,
+            pending: None,
+            error: None,
+            // A synthetic transfer makes the progress line part of the check.
+            transfer: Some(crate::transfer_ui::TransferState::Active {
+                direction: serial_assistant_rust::zmodem_transfer::Direction::Upload,
+                progress: Some(serial_assistant_rust::zmodem_transfer::Progress {
+                    index: 1,
+                    count: 3,
+                    name: "fixture-file.bin".into(),
+                    bytes: 1_992_294,
+                    total: Some(4_404_019),
+                }),
+                started: Instant::now()
+                    .checked_sub(Duration::from_millis(1600))
+                    .unwrap_or_else(Instant::now),
+            }),
+            notice: None,
+            last_transfer: None,
+        });
+        self.selected = Some(identity);
+        self.form_open = false;
+    }
     pub fn reconnect(&mut self, id: Identity) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.identity == id) else {
             return;
@@ -92,14 +152,17 @@ impl Workspace {
                 tab.connection = None;
                 tab.pending = None;
                 tab.error = None;
+                tab.transfer = None;
+                tab.notice = None;
                 tab.terminal = Terminal::default();
                 tab.identity = identity;
-                tab.connection = Some(ssh_client::start(
+                tab.connection = Some(ssh_client::start_with(
                     runtime.handle(),
                     tab.profile.clone(),
                     identity,
                     self.manager.get(identity.session).unwrap().cancellation(),
                     self.known_hosts.clone(),
+                    wake(&self.wake),
                 ));
                 self.selected = Some(identity);
             }
@@ -126,12 +189,13 @@ impl Workspace {
                 return;
             }
         };
-        let connection = ssh_client::start(
+        let connection = ssh_client::start_with(
             runtime.handle(),
             self.draft.clone(),
             id,
             self.manager.get(id.session).unwrap().cancellation(),
             self.known_hosts.clone(),
+            wake(&self.wake),
         );
         self.tabs.push(Tab {
             identity: id,
@@ -140,12 +204,31 @@ impl Workspace {
             connection: Some(connection),
             pending: None,
             error: None,
+            transfer: None,
+            notice: None,
+            last_transfer: None,
         });
         self.selected = Some(id);
     }
-    pub fn poll(&mut self) {
+    /// Returns true when a connection used its whole budget and more may be queued.
+    pub fn poll(&mut self) -> bool {
+        let mut more = false;
+        let limit = self.poll_time;
         for tab in &mut self.tabs {
-            for _ in 0..4 {
+            let started = Instant::now();
+            let mut notices = 0usize;
+            let mut bytes = 0usize;
+            loop {
+                // Always handle one notice so a zero time budget still progresses.
+                if notices > 0
+                    && (notices >= POLL_NOTICES
+                        || bytes >= POLL_BYTES
+                        || started.elapsed() >= limit)
+                {
+                    more = true;
+                    break;
+                }
+                notices += 1;
                 let Some(conn) = &mut tab.connection else {
                     break;
                 };
@@ -174,6 +257,7 @@ impl Workspace {
                             }
                             tab.connection = None;
                             tab.pending = None;
+                            tab.transfer = None;
                             break;
                         }
                     };
@@ -183,6 +267,7 @@ impl Workspace {
                             continue;
                         }
                         let closed = matches!(event.event, Event::State(State::Closed));
+                        let lifecycle = matches!(event.event, Event::State(_) | Event::Exit(_));
                         if closed
                             && self
                                 .manager
@@ -195,6 +280,7 @@ impl Workspace {
                         match self.manager.apply(event) {
                             Ok(Some(data)) => match tab.terminal.process(&data) {
                                 Ok(replies) => {
+                                    bytes += data.len();
                                     if !replies.is_empty()
                                         && let Err(e) = send(
                                             tab,
@@ -207,11 +293,16 @@ impl Workspace {
                                 }
                                 Err(e) => tab.error = Some(e.into()),
                             },
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if lifecycle {
+                                    record(&self.manager, tab.identity);
+                                }
+                            }
                             Err(e) => tab.error = Some(format!("工作階段事件：{e:?}")),
                         }
                         if closed {
                             tab.pending = None;
+                            tab.transfer = None;
                         }
                     }
                     Notice::Prompt {
@@ -243,18 +334,23 @@ impl Workspace {
                             identity,
                             event: Event::State(State::Failed),
                         });
-                        serial_assistant_rust::layout::log(&format!(
-                            "SSH session {} failed",
-                            identity.session.value()
-                        ));
+                        record(&self.manager, identity);
                         tab.error = Some(message);
                         tab.pending = None;
+                        tab.transfer = None;
                         tab.connection = None;
                         break;
+                    }
+                    Notice::Transfer { identity, notice } => {
+                        if identity != tab.identity {
+                            continue;
+                        }
+                        crate::workspace_transfer::notice(tab, notice);
                     }
                 }
             }
         }
+        more
     }
     pub fn answer(&mut self, id: Identity, answer: Answer) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.identity == id) else {
@@ -277,6 +373,7 @@ impl Workspace {
     }
     pub fn cancel(&mut self, id: Identity) {
         let _ = self.manager.close(id.session);
+        record(&self.manager, id);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.identity == id) {
             tab.pending = None;
         }
@@ -351,13 +448,34 @@ impl Workspace {
             let terminal=tab.map(|t|&t.terminal).unwrap_or(&self.raw_terminal);
             let (rows,columns)=terminal.screen().size();
             let error=if s.identity==self.raw {raw_error}else{tab.and_then(|t|t.error.as_deref())};
-            serde_json::json!({"id":s.identity.session.value(),"generation":s.identity.generation,"kind":format!("{:?}",s.kind),"state":format!("{:?}",s.state),"received":s.received,"transmitted":s.sent,"exit_code":s.exit_code,"rows":rows.get(),"columns":columns.get(),"error":error})
+            let transfer=tab.and_then(|t|t.transfer.as_ref()).map(|t|t.snapshot());
+            let last_transfer=tab.and_then(|t|t.last_transfer.as_ref()).map(|t|t.snapshot());
+            serde_json::json!({"id":s.identity.session.value(),"generation":s.identity.generation,"kind":format!("{:?}",s.kind),"state":format!("{:?}",s.state),"received":s.received,"transmitted":s.sent,"exit_code":s.exit_code,"rows":rows.get(),"columns":columns.get(),"error":error,"transfer":transfer,"last_transfer":last_transfer})
         }).collect())
     }
     pub fn save(&mut self) -> Result<(), String> {
         save_profile(&self.draft)?;
         self.saved = load_profiles()?.profiles;
         Ok(())
+    }
+}
+
+fn wake(wake: &Option<Wake>) -> Wake {
+    wake.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}))
+}
+
+fn record(manager: &Manager, id: Identity) {
+    if let Some(session) = manager.get(id.session) {
+        serial_assistant_rust::layout::log(&format!(
+            "SSH pid={} session={} generation={} state={:?} rx={} tx={} exit={:?}",
+            std::process::id(),
+            id.session.value(),
+            id.generation,
+            session.state,
+            session.received,
+            session.sent,
+            session.exit_code
+        ));
     }
 }
 

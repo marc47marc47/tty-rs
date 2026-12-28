@@ -50,6 +50,8 @@ pub struct Settings {
     pub checksum_trailer: usize,
     pub draft: String,
     pub presets: Vec<Preset>,
+    /// Folder last chosen for ZMODEM downloads; empty until the first download.
+    pub download_dir: String,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             checksum_trailer: 0,
             draft: String::new(),
             presets: vec![],
+            download_dir: String::new(),
         }
     }
 }
@@ -213,5 +216,20 @@ mod tests {
         assert!(s.presets[0].enabled);
         let copy: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(copy.presets[0].delay, 200);
+    }
+    #[test]
+    fn settings_download_dir_defaults_and_round_trips() {
+        // A settings file written before the field existed still loads.
+        let old: Settings = serde_json::from_str(r#"{"Port":"COM3","Baud":"9600"}"#).unwrap();
+        assert_eq!(old.port, "COM3");
+        assert_eq!(old.download_dir, "");
+        let s = Settings {
+            download_dir: "C:/下載/收件".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"DownloadDir\""));
+        let copy: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(copy.download_dir, "C:/下載/收件");
     }
 }

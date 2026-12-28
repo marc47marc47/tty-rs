@@ -2,6 +2,10 @@
 use crate::{
     session::{Cancellation, Command, Envelope, Event, Identity, State},
     session_prompt::{Answer, PromptKind, Trust},
+    ssh_transfer::Running,
+    zmodem,
+    zmodem_detect::{Detector, Hit},
+    zmodem_transfer::{Direction, Ending, FileResult, Progress, Request},
 };
 use russh::{ChannelMsg, client, keys::PublicKeyOrCertificate};
 use serde::{Deserialize, Serialize};
@@ -67,6 +71,37 @@ pub enum Notice {
         identity: Identity,
         message: String,
     },
+    Transfer {
+        identity: Identity,
+        notice: TransferNotice,
+    },
+}
+
+/// ZMODEM file transfer progress; file names stay out of logs and diagnostics.
+pub enum TransferNotice {
+    /// The remote side started `rz` (Upload) or `sz` (Download) and waits for an answer.
+    Offer(Direction),
+    Progress(Progress),
+    Finished {
+        ending: Ending,
+        files: Vec<FileResult>,
+    },
+}
+
+/// Called after every notice so the UI can repaint without polling.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct Outbox {
+    events: mpsc::Sender<Notice>,
+    wake: Wake,
+}
+impl Outbox {
+    async fn send(&self, notice: Notice) -> Result<(), ()> {
+        self.events.send(notice).await.map_err(|_| ())?;
+        (self.wake)();
+        Ok(())
+    }
 }
 
 pub struct Connection {
@@ -92,7 +127,7 @@ impl Drop for Connection {
 struct Handler {
     profile: Profile,
     identity: Identity,
-    events: mpsc::Sender<Notice>,
+    events: Outbox,
     waiting: Arc<AtomicBool>,
     known_hosts: PathBuf,
 }
@@ -148,18 +183,14 @@ impl client::Handler for Handler {
     }
 }
 
-async fn emit(
-    events: &mpsc::Sender<Notice>,
-    identity: Identity,
-    event: Event,
-) -> Result<(), russh::Error> {
+async fn emit(events: &Outbox, identity: Identity, event: Event) -> Result<(), russh::Error> {
     events
         .send(Notice::Event(Envelope { identity, event }))
         .await
         .map_err(|_| russh::Error::Disconnect)
 }
 async fn prompt(
-    events: &mpsc::Sender<Notice>,
+    events: &Outbox,
     identity: Identity,
     kind: PromptKind,
     text: String,
@@ -192,8 +223,28 @@ pub fn start(
     cancel: Cancellation,
     known_hosts: PathBuf,
 ) -> Connection {
+    start_with(
+        runtime,
+        profile,
+        identity,
+        cancel,
+        known_hosts,
+        Arc::new(|| {}),
+    )
+}
+
+/// Like [`start`], and calls `wake` after every notice that was delivered.
+pub fn start_with(
+    runtime: &tokio::runtime::Handle,
+    profile: Profile,
+    identity: Identity,
+    cancel: Cancellation,
+    known_hosts: PathBuf,
+    wake: Wake,
+) -> Connection {
     let (commands, receiver) = mpsc::channel(64);
     let (events, event_receiver) = mpsc::channel(128);
+    let events = Outbox { events, wake };
     let token = cancel.clone();
     let completion = Arc::new(Mutex::new(None));
     let finished = completion.clone();
@@ -228,7 +279,7 @@ pub fn start(
 async fn run(
     profile: Profile,
     identity: Identity,
-    events: &mpsc::Sender<Notice>,
+    events: &Outbox,
     mut commands: mpsc::Receiver<Command>,
     known_hosts: PathBuf,
 ) -> Result<(), String> {
@@ -244,6 +295,7 @@ async fn run(
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        nodelay: true,
         ..Default::default()
     });
     let connecting = client::connect(config, (profile.host.as_str(), profile.port), handler);
@@ -356,26 +408,7 @@ async fn run(
             .await
             .map_err(|_| "連線已取消")?;
     }
-    let mut exit = None;
-    loop {
-        tokio::select! {
-            command=commands.recv()=>match command {
-            Some(Command::TerminalInput(data)) if data.len()<=8192=>{
-                    for chunk in data.chunks(8192) { channel.data(chunk).await.map_err(|_|"SSH 寫入失敗")?; emit(events,identity,Event::Sent(chunk.len())).await.map_err(|_|"連線已取消")?; }
-                }
-                Some(Command::Resize {columns,rows}) if (1..=300).contains(&columns) && (1..=200).contains(&rows)=>{ channel.window_change(columns.into(),rows.into(),0,0).await.map_err(|_|"SSH 尺寸更新失敗")?; }
-                None=>break,
-                _=>return Err("SSH 不接受原始訊框或串口訊號操作。".into()),
-            },
-            message=channel.wait()=>match message {
-                Some(ChannelMsg::Data {data}) | Some(ChannelMsg::ExtendedData {data,..})=>{ for chunk in data.chunks(8192) { emit(events,identity,Event::Received(chunk.to_vec())).await.map_err(|_|"連線已取消")?; } }
-                Some(ChannelMsg::ExitStatus {exit_status})=>exit=Some(exit_status),
-                Some(ChannelMsg::Close) | None=>break,
-                Some(ChannelMsg::Eof)=>{},
-                _=>{},
-            }
-        }
-    }
+    let exit = interact(&mut channel, events, identity, &mut commands).await?;
     if let Some(code) = exit {
         emit(events, identity, Event::Exit(code))
             .await
@@ -385,6 +418,260 @@ async fn run(
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
     Ok(())
+}
+
+/// How long an unanswered offer is kept before it is declined.
+const OFFER_WAIT: Duration = Duration::from_secs(60);
+/// How long half of a possible ZMODEM header is withheld from the terminal.
+const HOLD: Duration = Duration::from_millis(50);
+
+enum Mode {
+    Terminal,
+    Offered {
+        hit: Hit,
+        deadline: tokio::time::Instant,
+    },
+    Transferring {
+        running: Running,
+        /// One received chunk waiting for room in the engine queue.
+        pending: Option<Vec<u8>>,
+        /// The engine closed its output queue.
+        drained: bool,
+    },
+}
+
+fn sized(columns: u16, rows: u16) -> bool {
+    (1..=300).contains(&columns) && (1..=200).contains(&rows)
+}
+async fn resize(
+    channel: &russh::Channel<client::Msg>,
+    columns: u16,
+    rows: u16,
+) -> Result<(), String> {
+    channel
+        .window_change(columns.into(), rows.into(), 0, 0)
+        .await
+        .map_err(|_| "SSH 尺寸更新失敗".into())
+}
+async fn write(channel: &russh::Channel<client::Msg>, data: &[u8]) -> Result<(), String> {
+    channel.data(data).await.map_err(|_| "SSH 寫入失敗".into())
+}
+async fn received(events: &Outbox, identity: Identity, data: &[u8]) -> Result<(), String> {
+    for chunk in data.chunks(8192) {
+        emit(events, identity, Event::Received(chunk.to_vec()))
+            .await
+            .map_err(|_| "連線已取消")?;
+    }
+    Ok(())
+}
+async fn transfer(
+    events: &Outbox,
+    identity: Identity,
+    notice: TransferNotice,
+) -> Result<(), String> {
+    events
+        .send(Notice::Transfer { identity, notice })
+        .await
+        .map_err(|_| "連線已取消".into())
+}
+/// Tells the remote program to give up and reports the offer as cancelled.
+async fn decline(
+    channel: &russh::Channel<client::Msg>,
+    events: &Outbox,
+    identity: Identity,
+) -> Result<(), String> {
+    write(channel, &zmodem::ABORT).await?;
+    transfer(
+        events,
+        identity,
+        TransferNotice::Finished {
+            ending: Ending::Cancelled,
+            files: vec![],
+        },
+    )
+    .await
+}
+fn begin(request: Request, initial: Vec<u8>, events: &Outbox, identity: Identity) -> Mode {
+    let outbox = events.clone();
+    let running = crate::ssh_transfer::spawn(
+        request,
+        initial,
+        // Progress is advisory: a full queue drops it instead of stalling the engine.
+        Box::new(move |progress| {
+            let notice = Notice::Transfer {
+                identity,
+                notice: TransferNotice::Progress(progress),
+            };
+            if outbox.events.try_send(notice).is_ok() {
+                (outbox.wake)();
+            }
+        }),
+    );
+    Mode::Transferring {
+        running,
+        pending: None,
+        drained: false,
+    }
+}
+
+const UNSUPPORTED: &str = "SSH 不接受原始訊框或串口訊號操作。";
+
+/// Terminal traffic, ZMODEM offers and transfers of an open shell channel.
+/// Returns the remote exit status, if one was reported.
+async fn interact(
+    channel: &mut russh::Channel<client::Msg>,
+    events: &Outbox,
+    identity: Identity,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Result<Option<u32>, String> {
+    let mut detector = Detector::default();
+    let mut mode = Mode::Terminal;
+    let mut exit = None;
+    loop {
+        let mut next = None;
+        match &mut mode {
+            Mode::Terminal => tokio::select! {
+                command = commands.recv() => match command {
+                    Some(Command::TerminalInput(data)) if data.len() <= 8192 => {
+                        write(channel, &data).await?;
+                        emit(events, identity, Event::Sent(data.len())).await.map_err(|_| "連線已取消")?;
+                    }
+                    Some(Command::Resize { columns, rows }) if sized(columns, rows) => {
+                        resize(channel, columns, rows).await?;
+                    }
+                    // Transfer answers only mean something while a transfer is offered.
+                    Some(Command::Upload(_) | Command::Download(_) | Command::CancelTransfer) => {}
+                    None => break,
+                    _ => return Err(UNSUPPORTED.into()),
+                },
+                message = channel.wait() => match message {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        let scan = detector.feed(&data);
+                        received(events, identity, &scan.passthrough).await?;
+                        if let Some(hit) = scan.hit {
+                            transfer(events, identity, TransferNotice::Offer(hit.direction)).await?;
+                            next = Some(Mode::Offered {
+                                hit,
+                                deadline: tokio::time::Instant::now() + OFFER_WAIT,
+                            });
+                        }
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
+                    Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                },
+                _ = tokio::time::sleep(HOLD), if detector.pending() => {
+                    let held = detector.flush();
+                    received(events, identity, &held).await?;
+                }
+            },
+            Mode::Offered { hit, deadline } => tokio::select! {
+                command = commands.recv() => match command {
+                    Some(Command::Upload(paths)) if hit.direction == Direction::Upload => {
+                        next = Some(begin(Request::Upload(paths), std::mem::take(&mut hit.rest), events, identity));
+                    }
+                    Some(Command::Download(directory)) if hit.direction == Direction::Download => {
+                        next = Some(begin(Request::Download(directory), std::mem::take(&mut hit.rest), events, identity));
+                    }
+                    // A cancel, or an answer that does not match what the remote side asked for.
+                    Some(Command::Upload(_) | Command::Download(_) | Command::CancelTransfer) => {
+                        decline(channel, events, identity).await?;
+                        next = Some(Mode::Terminal);
+                    }
+                    Some(Command::Resize { columns, rows }) if sized(columns, rows) => {
+                        resize(channel, columns, rows).await?;
+                    }
+                    Some(Command::TerminalInput(_)) => {}
+                    None => break,
+                    _ => return Err(UNSUPPORTED.into()),
+                },
+                message = channel.wait() => match message {
+                    // The remote program repeats its header while it waits; the first one is kept.
+                    Some(ChannelMsg::Data { .. }) | Some(ChannelMsg::ExtendedData { .. }) => {}
+                    Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
+                    Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                },
+                _ = tokio::time::sleep_until(*deadline) => {
+                    decline(channel, events, identity).await?;
+                    next = Some(Mode::Terminal);
+                }
+            },
+            Mode::Transferring {
+                running,
+                pending,
+                drained,
+            } => tokio::select! {
+                outcome = &mut running.task => {
+                    let mut outcome = outcome.map_err(|_| "檔案傳輸工作意外結束")?;
+                    // The engine's last words (ZFIN, OO or the abort sequence) may still be queued.
+                    while let Ok(bytes) = running.from_engine.try_recv() {
+                        write(channel, &bytes).await?;
+                    }
+                    if let Some(bytes) = pending.take() {
+                        outcome.leftover.extend(bytes);
+                    }
+                    emit(events, identity, Event::Counted { received: outcome.wire_in, sent: outcome.wire_out })
+                        .await
+                        .map_err(|_| "連線已取消")?;
+                    transfer(events, identity, TransferNotice::Finished { ending: outcome.ending, files: outcome.files }).await?;
+                    received(events, identity, &outcome.leftover).await?;
+                    next = Some(Mode::Terminal);
+                }
+                // Reserving instead of sending keeps the other branches served while
+                // the engine queue is full; a plain send here could deadlock both ways.
+                permit = running.to_engine.reserve(), if pending.is_some() => match permit {
+                    Ok(permit) => {
+                        if let Some(bytes) = pending.take() {
+                            permit.send(bytes);
+                        }
+                    }
+                    // The engine has finished; the task branch returns the bytes to the terminal.
+                    Err(_) => tokio::task::yield_now().await,
+                },
+                message = channel.wait(), if pending.is_none() => match message {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        *pending = Some(data.to_vec());
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
+                    Some(ChannelMsg::Close) | None => {
+                        running.cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    _ => {}
+                },
+                bytes = running.from_engine.recv(), if !*drained => match bytes {
+                    Some(mut bytes) => {
+                        // Join what is ready so many small frames share one SSH packet.
+                        while bytes.len() < 32 * 1024
+                            && let Ok(more) = running.from_engine.try_recv()
+                        {
+                            bytes.extend(more);
+                        }
+                        write(channel, &bytes).await?;
+                    }
+                    None => *drained = true,
+                },
+                command = commands.recv() => match command {
+                    Some(Command::CancelTransfer) => running.cancel.store(true, Ordering::Release),
+                    Some(Command::Resize { columns, rows }) if sized(columns, rows) => {
+                        resize(channel, columns, rows).await?;
+                    }
+                    // Keystrokes would corrupt the protocol stream.
+                    Some(Command::TerminalInput(_) | Command::Upload(_) | Command::Download(_)) => {}
+                    None => {
+                        running.cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    _ => return Err(UNSUPPORTED.into()),
+                },
+            },
+        }
+        if let Some(mode_next) = next {
+            mode = mode_next;
+        }
+    }
+    Ok(exit)
 }
 
 async fn expect_success(

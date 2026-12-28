@@ -11,12 +11,74 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+#[path = "zmodem.rs"]
+pub mod zmodem_support;
+use serial_assistant_rust::{
+    zmodem_receive::receive_files,
+    zmodem_send::send_files,
+    zmodem_transfer::{Link, Timing},
+};
+use zmodem_support::{Files, MemorySink, MemorySource, QueueLink, Store};
+
+/// Stands in for lrzsz: `rz\r` receives into `received`, `sz\r` sends `offered`.
+#[derive(Default)]
+pub struct ZmodemPeer {
+    pub offered: Mutex<Files>,
+    pub received: Store,
+    /// Set while a transfer thread consumes the channel's input.
+    input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+}
+
 pub const PASSWORD: &str = "integration-only-password-勿記錄";
+#[derive(Clone, Copy, Default)]
+pub enum Mode {
+    #[default]
+    Normal,
+    RejectPty,
+    RejectShell,
+    StallPty,
+}
 #[derive(Clone)]
 pub struct Server {
+    mode: Mode,
     pub observations: Arc<Mutex<Vec<(u32, u32)>>>,
     pub auth: Arc<AtomicUsize>,
     pub accepted_key: Arc<Mutex<Option<russh::keys::PublicKey>>>,
+    pub zmodem: Arc<ZmodemPeer>,
+}
+impl Server {
+    /// Runs the peer side of a ZMODEM transfer on its own thread.
+    fn transfer(&self, id: ChannelId, receive: bool, session: &mut Session) {
+        let (sender, input) = std::sync::mpsc::channel();
+        *self.zmodem.input.lock().unwrap() = Some(sender);
+        let peer = self.zmodem.clone();
+        let handle = session.handle();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let mut link = QueueLink::new(
+                input,
+                Box::new(move |bytes: &[u8]| {
+                    runtime
+                        .block_on(handle.data(id, bytes.to_vec()))
+                        .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+                }),
+            );
+            if receive {
+                let _ = link.write(b"rz waiting to receive.\r\n");
+                let mut sink = MemorySink::new(peer.received.clone());
+                receive_files(&mut link, &mut sink, &[], Timing::default());
+            } else {
+                let mut source = MemorySource::new(peer.offered.lock().unwrap().clone());
+                send_files(&mut link, &mut source, &[], true, Timing::default());
+            }
+            *peer.input.lock().unwrap() = None;
+            let _ = link.write(if receive {
+                b"DONE-RZ\r\n"
+            } else {
+                b"DONE-SZ\r\n"
+            });
+        });
+    }
 }
 impl server::Handler for Server {
     type Error = russh::Error;
@@ -73,6 +135,11 @@ impl server::Handler for Server {
     ) -> Result<(), Self::Error> {
         assert_eq!(term, "xterm-256color");
         self.observations.lock().unwrap().push((cols, rows));
+        match self.mode {
+            Mode::RejectPty => return session.channel_failure(id),
+            Mode::StallPty => return Ok(()),
+            _ => {}
+        }
         session.channel_success(id)
     }
     async fn shell_request(
@@ -80,6 +147,9 @@ impl server::Handler for Server {
         id: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if matches!(self.mode, Mode::RejectShell) {
+            return session.channel_failure(id);
+        }
         session.channel_success(id)?;
         session.data(id, b"\x1b[2J\x1b[HREADY-SSH\r\n".to_vec())
     }
@@ -101,6 +171,19 @@ impl server::Handler for Server {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        {
+            let mut input = self.zmodem.input.lock().unwrap();
+            if let Some(sender) = input.as_ref() {
+                if sender.send(data.to_vec()).is_ok() {
+                    return Ok(());
+                }
+                *input = None;
+            }
+        }
+        if data == b"rz\r" || data == b"sz\r" {
+            self.transfer(id, data == b"rz\r", session);
+            return Ok(());
+        }
         if data == b"flood" {
             session.data(id, vec![b'x'; 3 * 1024 * 1024])
         } else if data == b"exit\r" {
@@ -114,12 +197,17 @@ impl server::Handler for Server {
 }
 
 pub async fn fixture() -> (u16, Server, tokio::task::JoinHandle<()>) {
+    fixture_with(Mode::Normal).await
+}
+pub async fn fixture_with(mode: Mode) -> (u16, Server, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handler = Server {
+        mode,
         observations: Arc::default(),
         auth: Arc::default(),
         accepted_key: Arc::default(),
+        zmodem: Arc::default(),
     };
     let config = Arc::new(server::Config {
         keys: vec![

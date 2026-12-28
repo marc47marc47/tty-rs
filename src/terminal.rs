@@ -113,6 +113,18 @@ impl Terminal {
             }
             .into_bytes();
         }
+        let edit_code = match key {
+            Key::Insert => Some(2),
+            Key::Delete => Some(3),
+            Key::PageUp => Some(5),
+            Key::PageDown => Some(6),
+            _ => None,
+        };
+        if modifier > 1
+            && let Some(code) = edit_code
+        {
+            return format!("\x1b[{code};{modifier}~").into_bytes();
+        }
         let prefix = if self.screen().application_cursor() {
             b'O'
         } else {
@@ -131,11 +143,18 @@ impl Terminal {
             Key::Tab if shift => b"\x1b[Z".to_vec(),
             Key::Tab => vec![9],
             Key::Delete => b"\x1b[3~".to_vec(),
+            Key::Insert => b"\x1b[2~".to_vec(),
             Key::PageUp => b"\x1b[5~".to_vec(),
             Key::PageDown => b"\x1b[6~".to_vec(),
             Key::Character(c) if control && c.is_ascii() => {
                 let c = c.to_ascii_uppercase() as u8;
-                if (b'@'..=b'_').contains(&c) {
+                if matches!(c, b' ' | b'2') {
+                    vec![0]
+                } else if matches!(c, b'?' | b'8') {
+                    vec![127]
+                } else if (b'3'..=b'7').contains(&c) {
+                    vec![c - b'3' + 27]
+                } else if (b'@'..=b'_').contains(&c) {
                     vec![c & 31]
                 } else {
                     vec![]
@@ -180,6 +199,7 @@ pub enum Key {
     Escape,
     Tab,
     Delete,
+    Insert,
     PageUp,
     PageDown,
     Character(char),

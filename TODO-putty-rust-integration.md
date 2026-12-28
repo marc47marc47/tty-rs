@@ -85,6 +85,7 @@ SessionManager 是狀態唯一擁有者。MCP/WebView 讀取篩選後快照，�
 - DEC-004：依相依與關卡推進，阻塞不可略過。
 - DEC-005：SSH互動內容與秘密不進一般log/MCP。
 - DEC-006：先契約及受控測試，再UI、獨立互通及實機。
+- DEC-007（2026-12-29）：rz/sz 走終端內 ZMODEM（SSH 與串口／TCP 終端）；SFTP/SCP 仍為 FUT-05。DEC-001「進階功能延後」的其餘項目不變。
 
 ## 議題與討論
 
@@ -99,6 +100,7 @@ SessionManager 是狀態唯一擁有者。MCP/WebView 讀取篩選後快照，�
 | FUT-07 | DEFERRED | Pageant/金鑰工具 | 相容範圍、授權及既有庫 |
 | FUT-08 | DEFERRED | SSH內容公開MCP | 明確授權及撤回 |
 | FUT-09 | DEFERRED | DSR/DTR | 平台、驅動及硬體驗收 |
+| FUT-10 | 見另檔 | 終端速度、版面精簡、rz/sz（ZMODEM） | 項目、契約與驗證紀錄在 `TODO-terminal-speed-ui-zmodem.md` |
 
 新增 ISSUE 格式：日期／提出者／問題／重現步驟／證據／影響ID／方案／決策／須重跑驗證。修改 DEC 時保留舊紀錄，禁止覆寫歷史。
 

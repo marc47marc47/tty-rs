@@ -88,3 +88,109 @@ fn session_contract_scripted_fragments_delay_faults_and_backpressure() {
     }
     assert_eq!(fragments, (0..256).map(|n| n as u8).collect::<Vec<_>>());
 }
+
+fn ready(manager: &mut Manager, kind: Kind) -> Identity {
+    let id = manager.create(kind).unwrap();
+    let id = manager.connect(id.session).unwrap();
+    let path: &[State] = match kind {
+        Kind::Ssh => &[State::Authenticating, State::OpeningPty, State::Ready],
+        _ => &[State::Ready],
+    };
+    for state in path {
+        manager
+            .apply(Envelope {
+                identity: id,
+                event: Event::State(*state),
+            })
+            .unwrap();
+    }
+    id
+}
+
+#[test]
+fn session_contract_transfer_commands() {
+    use serial_assistant_rust::session::Command;
+    use std::path::PathBuf;
+    let files = |count: usize| Command::Upload(vec![PathBuf::from("a"); count]);
+    let mut manager = Manager::default();
+    for kind in [Kind::Ssh, Kind::Serial, Kind::TcpClient] {
+        let id = ready(&mut manager, kind);
+        let session = manager.get(id.session).unwrap();
+        assert_eq!(session.validate_command(&files(1)), Ok(()));
+        assert_eq!(session.validate_command(&files(64)), Ok(()));
+        assert_eq!(
+            session.validate_command(&Command::Download(PathBuf::from("d"))),
+            Ok(())
+        );
+        assert_eq!(session.validate_command(&Command::CancelTransfer), Ok(()));
+        assert_eq!(session.validate_command(&files(0)), Err(Error::Unsupported));
+        assert_eq!(
+            session.validate_command(&files(65)),
+            Err(Error::Unsupported)
+        );
+    }
+    let udp = ready(&mut manager, Kind::Udp);
+    let session = manager.get(udp.session).unwrap();
+    for command in [
+        files(1),
+        Command::Download(PathBuf::from("d")),
+        Command::CancelTransfer,
+    ] {
+        assert_eq!(session.validate_command(&command), Err(Error::Unsupported));
+    }
+    let idle = manager.create(Kind::Ssh).unwrap();
+    let idle = manager.connect(idle.session).unwrap();
+    let session = manager.get(idle.session).unwrap();
+    for command in [
+        files(1),
+        Command::Download(PathBuf::from("d")),
+        Command::CancelTransfer,
+    ] {
+        assert_eq!(session.validate_command(&command), Err(Error::NotReady));
+    }
+}
+
+#[test]
+fn session_contract_counted_adds_once() {
+    let mut manager = Manager::default();
+    let id = ready(&mut manager, Kind::Ssh);
+    let counted = |received, sent| Event::Counted { received, sent };
+    assert_eq!(
+        manager.apply(Envelope {
+            identity: id,
+            event: counted(5, 7),
+        }),
+        Ok(None)
+    );
+    let session = manager.get(id.session).unwrap();
+    assert_eq!((session.received, session.sent), (5, 7));
+    assert_eq!(
+        manager.apply(Envelope {
+            identity: id,
+            event: counted(u64::MAX, 0),
+        }),
+        Err(Error::Overflow)
+    );
+    let session = manager.get(id.session).unwrap();
+    assert_eq!((session.received, session.sent), (5, 7));
+    let stale = Identity {
+        generation: id.generation + 1,
+        ..id
+    };
+    assert_eq!(
+        manager.apply(Envelope {
+            identity: stale,
+            event: counted(1, 1),
+        }),
+        Err(Error::StaleGeneration)
+    );
+    let idle = manager.create(Kind::Ssh).unwrap();
+    let idle = manager.connect(idle.session).unwrap();
+    assert_eq!(
+        manager.apply(Envelope {
+            identity: idle,
+            event: counted(1, 1),
+        }),
+        Err(Error::NotReady)
+    );
+}

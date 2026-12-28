@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tty-rs 新版面示意</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101010;color:#dcdcdc;font:15px/1.4 "Microsoft JhengHei","PingFang TC",system-ui,sans-serif}
+main{max-width:1320px;margin:0 auto;padding:24px 20px 60px}
+h1{font-size:26px;margin:0 0 6px}
+h2{font-size:19px;margin:44px 0 4px;color:#fff}
+p{margin:0 0 12px;color:#b8b8b8;max-width:900px}
+.note{color:#e8c66a}
+.win{border:1px solid #444;border-radius:8px;overflow:hidden;background:#1b1b1b;display:flex;flex-direction:column;height:640px}
+.bar{background:#2b2b2b;color:#c8c8c8;font-size:13px;padding:6px 12px;border-bottom:1px solid #111}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 8px}
+.nav{gap:4px;border-bottom:1px solid #343434}
+.b,.t{font:inherit;color:#dcdcdc;border:0;border-radius:4px;padding:4px 10px;cursor:pointer}
+.b{background:#3a3a3a}.b:hover{background:#4a4a4a}
+.t{background:none}.t.on,.b.pri{background:#0b5f93;color:#fff}
+.x{font:inherit;color:inherit;background:none;border:0;padding:0 2px;cursor:pointer;font-size:13px}
+.f{font:inherit;color:#eee;background:#0e0e0e;border:1px solid #4a4a4a;border-radius:4px;padding:4px 8px;min-width:0}
+.c{display:inline-flex;align-items:center;gap:5px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.tab{display:inline-flex;align-items:center;gap:8px}
+.term{margin:0;flex:1;min-height:0;overflow:hidden;background:#0c121b;color:#dce6f0;font:15px/1.45 Consolas,"Cascadia Mono",monospace;padding:6px 8px;white-space:pre-wrap}
+.d{color:#5aa2ee}.e{color:#35d07f}
+.cur{border-bottom:2px solid #9be29b}
+.status{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;padding:5px 10px;border-top:1px solid #343434;color:#b4b4b4;font-size:14px}
+.hold{flex:1;min-height:0;display:flex;position:relative}
+.pop{position:absolute;top:4px;left:150px;width:440px;max-width:calc(100% - 16px);background:#262626;border:1px solid #4a4a4a;border-radius:6px;padding:14px;display:grid;grid-template-columns:76px minmax(0,1fr);gap:10px;align-items:center;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.pair{display:flex;gap:6px}.pair .f:first-child{flex:1}
+.prog{flex:1 1 200px;max-width:360px;height:8px;border-radius:4px;background:#3a3a3a;overflow:hidden}
+.prog span{display:block;width:45%;height:100%;background:#2f9be0}
+.rx{margin:0 8px;flex:1;min-height:0;overflow:hidden;background:#0e0e0e;border:1px solid #343434;border-radius:4px;padding:8px;color:#e4e4e4;font:15px/1.45 Consolas,"Cascadia Mono",monospace;white-space:pre-wrap}
+[hidden]{display:none!important}
+table{border-collapse:collapse;margin:8px 0 0}
+td,th{border:1px solid #3a3a3a;padding:6px 12px;text-align:left}
+th{background:#222;color:#fff}
+</style>
+</head>
+<body>
+<main>
+<h1>tty-rs 新版面示意</h1>
+<p>四張畫面由上往下排列。主機名稱、檔名與數字都是假資料；顏色與字型是近似值，實作會沿用程式現有的字型與配色。</p>
+<table>
+<tr><th>位置</th><th>現在</th><th>改完</th></tr>
+<tr><td>SSH 終端上方</td><td>9 列</td><td>2 列</td></tr>
+<tr><td>其他分頁上方</td><td>5 列</td><td>2 列（進階展開時 3 列）</td></tr>
+</table>
+
+<h2>1　SSH 分頁</h2>
+<p>終端上方只剩主分頁列與工作階段列。分頁標籤帶狀態色點與 ×，主機、狀態、尺寸、流量移到底部狀態列。</p>
+<div class="win">
+<div class="bar">離線串列埠助手 · Rust</div>
+<nav class="row nav" aria-label="主分頁">
+<button class="t">接收</button><button class="t">多條指令</button><button class="t">波形</button><button class="t">收發檢視</button><button class="t on">SSH</button><button class="t">終端</button>
+</nav>
+<div class="row">
+<span class="t on tab"><span class="dot" style="background:#35d07f" aria-hidden="true"></span>root@vm-demo <button class="x" aria-label="關閉連線">✕</button></span>
+<span class="t tab"><span class="dot" style="background:#9a9a9a" aria-hidden="true"></span>build-server <button class="x" aria-label="移除分頁">✕</button></span>
+<button class="b" aria-label="新增 SSH 連線">＋</button>
+</div>
+<pre class="term">[root@vm-demo ~]# cd kb
+[root@vm-demo kb]# ls
+<span class="d">bin  data  etc</span>  LICENSE  <span class="d">logs</span>  README.md  setenv.app  <span class="e">start-kbserve.sh  stop-kbserve.sh</span>
+[root@vm-demo kb]# ls -ltr
+total 56
+drwxr-xr-x 2 root root    43 Dec 28 17:06 <span class="d">etc</span>
+drwxr-xr-x 3 root root    20 Dec 28 21:22 <span class="d">data</span>
+drwxr-xr-x 2 root root    87 Dec 29 00:00 <span class="d">logs</span>
+drwxr-xr-x 2 root root    33 Dec 29 03:01 <span class="d">bin</span>
+-rw-r--r-- 1 root root 28821 Dec 29 03:01 README.md
+-rw-r--r-- 1 root root 11357 Dec 29 03:01 LICENSE
+-rwxr-xr-x 1 root root   194 Dec 29 03:01 <span class="e">stop-kbserve.sh</span>
+-rwxr-xr-x 1 root root   256 Dec 29 03:01 <span class="e">start-kbserve.sh</span>
+-rw-r--r-- 1 root root   339 Dec 29 03:01 setenv.app
+[root@vm-demo kb]# <span class="cur">&nbsp;</span></pre>
+<div class="status"><span>root@vm-demo:22</span><span>Ready</span><span>132×40</span><span>↓ 12.3 KB　↑ 1.1 KB</span></div>
+</div>
+
+<h2>2　按「＋」新增 SSH 連線</h2>
+<p>原本佔三列的連線表單改成彈出視窗，連上後自動收起。<span class="note">可以按「＋」開關視窗。</span>沒有任何分頁時，表單會直接顯示在終端區中央。</p>
+<div class="win">
+<div class="bar">離線串列埠助手 · Rust</div>
+<nav class="row nav" aria-label="主分頁">
+<button class="t">接收</button><button class="t">多條指令</button><button class="t">波形</button><button class="t">收發檢視</button><button class="t on">SSH</button><button class="t">終端</button>
+</nav>
+<div class="row">
+<span class="t on tab"><span class="dot" style="background:#35d07f" aria-hidden="true"></span>root@vm-demo <button class="x" aria-label="關閉連線">✕</button></span>
+<button class="b pri" id="plus" aria-label="新增 SSH 連線" aria-expanded="true">＋</button>
+</div>
+<div class="hold">
+<pre class="term">[root@vm-demo ~]# uptime
+ 03:12:44 up 12 days,  4:07,  1 user,  load average: 0.02, 0.04, 0.00
+[root@vm-demo ~]# <span class="cur">&nbsp;</span></pre>
+<form class="pop" id="pop" aria-label="新增 SSH 連線" onsubmit="return false">
+<label for="n-saved">已儲存</label>
+<select id="n-saved" class="f"><option>build-server</option><option>vm-demo</option></select>
+<label for="n-host">主機</label>
+<div class="pair"><input id="n-host" class="f" value="192.0.2.10"><input class="f" aria-label="埠" style="width:64px" value="22"></div>
+<label for="n-user">使用者</label>
+<input id="n-user" class="f" value="root">
+<label for="n-key">私鑰</label>
+<div class="pair"><input id="n-key" class="f" placeholder="留空使用密碼"><button type="button" class="b">選擇</button></div>
+<label for="n-name">名稱</label>
+<input id="n-name" class="f" value="build-server">
+<span></span>
+<div class="pair" style="justify-content:flex-end"><button type="button" class="b" style="flex:none">儲存設定</button><button type="button" class="b pri">連線</button></div>
+</form>
+</div>
+<div class="status"><span>root@vm-demo:22</span><span>Ready</span><span>132×40</span><span>↓ 2.1 KB　↑ 0.3 KB</span></div>
+</div>
+
+<h2>3　遠端執行 rz，上傳進行中</h2>
+<p>偵測到 rz 後自動跳出選檔視窗，選完就開始傳。進度、速度、取消都在底部狀態列，終端不會再出現 <code>**B0100000023be50</code> 這種亂碼。遠端執行 sz 時則跳出資料夾選擇視窗。</p>
+<div class="win">
+<div class="bar">離線串列埠助手 · Rust</div>
+<nav class="row nav" aria-label="主分頁">
+<button class="t">接收</button><button class="t">多條指令</button><button class="t">波形</button><button class="t">收發檢視</button><button class="t on">SSH</button><button class="t">終端</button>
+</nav>
+<div class="row">
+<span class="t on tab"><span class="dot" style="background:#35d07f" aria-hidden="true"></span>root@vm-demo <button class="x" aria-label="關閉連線">✕</button></span>
+<button class="b" aria-label="新增 SSH 連線">＋</button>
+</div>
+<pre class="term">[root@vm-demo kb]# ls
+<span class="d">bin  data  etc</span>  LICENSE  <span class="d">logs</span>  README.md  setenv.app
+[root@vm-demo kb]# rz
+rz waiting to receive.
+</pre>
+<div class="status">
+<span style="color:#fff">↑ 上傳 2/3　release-notes.pdf</span>
+<span class="prog" role="img" aria-label="進度 45%"><span></span></span>
+<span>45%　1.9 / 4.2 MB　1.2 MB/s</span>
+<button class="b">取消</button>
+<span style="margin-left:auto">root@vm-demo:22　傳輸中，鍵盤輸入暫停</span>
+</div>
+</div>
+
+<h2>4　接收分頁（其他分頁共用的連線列）</h2>
+<p>標題列移除，串列埠設定壓成一列；埠與鮑率各合併成一個可輸入的下拉欄。<span class="note">可以按「進階」與「校驗」看展開後的樣子。</span></p>
+<div class="win">
+<div class="bar">離線串列埠助手 · Rust</div>
+<nav class="row nav" aria-label="主分頁">
+<button class="t on">接收</button><button class="t">多條指令</button><button class="t">波形</button><button class="t">收發檢視</button><button class="t">SSH</button><button class="t">終端</button>
+</nav>
+<div class="row">
+<select class="f" aria-label="模式"><option>串列埠</option><option>TCP Client</option><option>TCP Server</option><option>UDP</option></select>
+<input class="f" aria-label="串列埠" list="ports" value="COM17" style="width:110px">
+<datalist id="ports"><option value="COM3"></option><option value="COM17"></option></datalist>
+<input class="f" aria-label="鮑率" list="bauds" value="115200" style="width:110px">
+<datalist id="bauds"><option value="9600"></option><option value="19200"></option><option value="115200"></option><option value="921600"></option></datalist>
+<button class="b pri">開啟連線</button>
+<span style="margin-left:auto;color:#b4b4b4">8N1 · 無流控</span>
+<button class="b" id="advBtn" aria-expanded="false">進階 ▾</button>
+</div>
+<div class="row" id="adv" hidden style="padding-top:0">
+<label class="c">資料位元 <select class="f"><option>8</option><option>7</option><option>6</option><option>5</option></select></label>
+<label class="c">同位檢查 <select class="f"><option>無</option><option>奇數</option><option>偶數</option></select></label>
+<label class="c">停止位元 <select class="f"><option>1</option><option>1.5</option><option>2</option></select></label>
+<label class="c">流量控制 <select class="f"><option>無</option><option>XON／XOFF</option><option>RTS／CTS</option></select></label>
+<label class="c"><input type="checkbox"> DTR</label>
+<label class="c"><input type="checkbox"> RTS</label>
+</div>
+<div class="row" style="border-top:1px solid #343434">
+<button class="b">清除</button><button class="b">儲存畫面</button><button class="b">記錄原始位元組</button>
+<label class="c"><input type="checkbox"> HEX 顯示</label>
+<label class="c"><input type="checkbox"> 時間戳記</label>
+<label class="c"><input type="checkbox"> 置頂</label>
+</div>
+<pre class="rx">boot: ready
+adc=1023 temp=24.6
+adc=1019 temp=24.6
+adc=1021 temp=24.7</pre>
+<div class="row">
+<strong>發送</strong>
+<label class="c"><input type="checkbox"> HEX</label>
+<label class="c"><input type="checkbox"> 附加 CRLF</label>
+<button class="b" id="chkBtn" aria-expanded="false" style="margin-left:auto">校驗：無 ▾</button>
+</div>
+<div class="row" id="chk" hidden style="padding-top:0">
+<label class="c">附加校驗 <select class="f"><option>無</option><option>Modbus CRC16</option><option>累加和補數</option><option>異或和</option></select></label>
+<label class="c">起始位元組 <input class="f" style="width:70px" value="1"></label>
+<label class="c">排除尾端位元組 <input class="f" style="width:70px" value="0"></label>
+</div>
+<textarea class="f" aria-label="發送內容" style="margin:0 8px;height:60px;resize:none;font-family:Consolas,'Cascadia Mono',monospace">AT+VERSION?</textarea>
+<div class="row">
+<button class="b pri" title="Ctrl + Enter">發送</button>
+<label class="c">間隔 <input class="f" style="width:80px" value="1000"> 毫秒</label>
+<button class="b">定時發送</button><button class="b">發送檔案</button><button class="b">停止</button><button class="b">清除輸入</button>
+</div>
+<div class="status"><span>串列埠未開啟</span><span>接收 0 B　發送 0 B</span></div>
+</div>
+</main>
+<script>
+function toggle(button, panel, label) {
+  button.addEventListener('click', function () {
+    var open = panel.hidden;
+    panel.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+    if (label) button.textContent = label + (open ? ' ▴' : ' ▾');
+  });
+}
+toggle(document.getElementById('plus'), document.getElementById('pop'));
+toggle(document.getElementById('advBtn'), document.getElementById('adv'), '進階');
+toggle(document.getElementById('chkBtn'), document.getElementById('chk'), '校驗：無');
+</script>
+</body>
+</html>

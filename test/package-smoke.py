@@ -14,13 +14,42 @@ import urllib.request
 archive = Path(sys.argv[1]).resolve()
 work = Path(tempfile.mkdtemp(prefix="deploy.", dir=archive.parent))
 with tarfile.open(archive) as bundle:
+    for member in bundle.getmembers():
+        parts = Path(member.name).parts
+        if member.isfile():
+            assert len(parts) > 1
+            assert parts[1] not in {"tmp", "data", "logs"}, member.name
+            assert member.name.rsplit("/", 1)[-1] not in {"settings.json", "sessions.json", "ssh_known_hosts"}, member.name
+            assert not member.name.endswith((".pem", ".key", ".ppk")), member.name
+            payload = bundle.extractfile(member).read()
+            for marker in [b"integration-only-" + b"password-", b"only-in-memory-" + b"passphrase"]:
+                assert marker not in payload, f"Test secret leaked into {member.name}"
+    assert any(m.name.endswith("/third-party/inventory.json") for m in bundle.getmembers())
     bundle.extractall(work, filter="data")
+print("PASS: package contains dependency provenance and excludes user state, private-key files and test credentials")
 root, = [path for path in work.iterdir() if path.is_dir()]
 with socket.socket() as reservation:
     reservation.bind(("127.0.0.1", 0))
     port = reservation.getsockname()[1]
 (root / "etc/app.json").write_text(json.dumps({"port": port}), encoding="utf-8")
 executable = root / "bin" / ("serial-assistant-rust.exe" if os.name == "nt" else "serial-assistant-rust")
+rzsz = root / "bin" / ("rzsz.exe" if os.name == "nt" else "rzsz")
+usage = subprocess.run([str(rzsz), "--help"], capture_output=True, timeout=10)
+assert usage.returncode == 0 and b"sz" in usage.stdout, usage
+source = work / "rzsz-source.bin"
+source.write_bytes(bytes(range(256)) * 400)
+target = work / "rzsz-target"
+target.mkdir()
+sender = subprocess.Popen([str(rzsz), "sz", source.name], cwd=work, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+# Each program's output is the other one's input, as on a serial line.
+receiver = subprocess.Popen([str(rzsz), "rz", "--directory", str(target)], stdin=sender.stdout,
+                            stdout=sender.stdin, stderr=subprocess.DEVNULL)
+sender.stdout.close()
+sender.stdin.close()
+assert receiver.wait(timeout=30) == 0 and sender.wait(timeout=30) == 0, (receiver.returncode, sender.returncode)
+assert (target / source.name).read_bytes() == source.read_bytes()
+print("PASS: packaged rzsz transfers a file between its sz and rz programs")
 environment = dict(os.environ, TTY_RS_HOME=str(root))
 process = subprocess.Popen(
     [str(executable), "--hidden"], env=environment, cwd=work,
@@ -57,6 +86,22 @@ try:
     webview = subprocess.run([str(launcher), "--check-webview"], capture_output=True, env=environment, timeout=25)
     assert webview.returncode == 0, webview.stderr.decode(errors="replace")
     print("PASS: native WebView engine loads the packaged dashboard")
+    if sys.platform.startswith("linux"):
+        # The launcher writes its clickable entry for wherever the package was extracted.
+        entry = (root / "tty-rs.desktop").read_text(encoding="utf-8")
+        assert f'Exec="{root / "tty-rs"}"' in entry.splitlines(), entry
+        assert f'Icon={root / "assets/icon.png"}' in entry.splitlines(), entry
+        assert os.access(root / "tty-rs.desktop", os.X_OK)
+        home = root / "tmp/menu-home"
+        menu = dict(environment, HOME=str(home), XDG_DATA_HOME="")
+        installed = home / ".local/share/applications/tty-rs.desktop"
+        subprocess.run([str(launcher), "--install-desktop-entry"], env=menu, check=True, timeout=10)
+        assert installed.read_text(encoding="utf-8") == entry
+        subprocess.run([str(launcher), "--remove-desktop-entry"], env=menu, check=True, timeout=10)
+        assert not installed.exists()
+        print("PASS: Linux desktop entry beside the launcher, and application-menu registration")
+    subprocess.run([sys.executable, str(root / "test/ui-smoke.py"), str(executable)],
+                   env=environment, check=True, timeout=25)
     request = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", data=b"")
     with urllib.request.urlopen(request, timeout=3):
         pass

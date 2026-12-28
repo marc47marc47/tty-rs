@@ -51,3 +51,13 @@ awk -v port="$port" '{print "[127.0.0.1]:" port " " $1 " " $2}' "$stage/host_key
 export TTY_RS_OPENSSH_HOST=127.0.0.1 TTY_RS_OPENSSH_PORT="$port" TTY_RS_OPENSSH_USER="$(id -un)"
 export TTY_RS_OPENSSH_KEY="$stage/client_key" TTY_RS_OPENSSH_KNOWN_HOSTS="$stage/known_hosts"
 cargo test --locked --features webview --test openssh_interop -- --ignored --nocapture
+# rz/sz and interactive programs over the same isolated server. Needs GNU lrzsz;
+# without it this part is reported as not run instead of passing silently.
+if command -v rz >/dev/null && command -v sz >/dev/null; then
+  export TTY_RS_LRZSZ_REMOTE_DIR="$stage/transfer"
+  mkdir -p "$TTY_RS_LRZSZ_REMOTE_DIR"
+  cargo test --locked --features webview --test openssh_lrzsz -- --ignored --nocapture --test-threads=1
+else
+  echo 'NOT RUN: lrzsz is not installed; rz/sz over OpenSSH was not verified.' >&2
+  exit 3
+fi

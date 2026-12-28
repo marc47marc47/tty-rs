@@ -10,8 +10,9 @@ try {
     $buildProfile = if ($DebugBuild) { 'debug' } else { 'release' }
     New-Item -ItemType Directory -Force bin | Out-Null
     Copy-Item -LiteralPath "target/$buildProfile/serial-assistant-rust.exe" -Destination 'bin/serial-assistant-rust.exe'
+    Copy-Item -LiteralPath "target/$buildProfile/rzsz.exe" -Destination 'bin/rzsz.exe'
     Copy-Item -LiteralPath "target/$buildProfile/tty-rs.exe" -Destination 'tty-rs.exe'
-    Write-Host 'Built ./bin/serial-assistant-rust.exe and ./tty-rs.exe'
+    Write-Host 'Built ./bin/serial-assistant-rust.exe, ./bin/rzsz.exe and ./tty-rs.exe'
 } finally {
     Pop-Location
 }

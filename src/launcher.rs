@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use serial_assistant_rust::{http, layout, runtime};
+use serial_assistant_rust::{desktop_entry, http, layout, runtime};
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -11,7 +11,57 @@ use tao::{
 };
 use wry::WebViewBuilder;
 
+const INSTALL_ENTRY: &str = "--install-desktop-entry";
+const REMOVE_ENTRY: &str = "--remove-desktop-entry";
+
+/// Registers or removes the application-menu entry; `None` for any other start.
+fn menu_entry() -> Option<Result<String, String>> {
+    let install = std::env::args()
+        .skip(1)
+        .find_map(|argument| match argument.as_str() {
+            INSTALL_ENTRY => Some(true),
+            REMOVE_ENTRY => Some(false),
+            _ => None,
+        })?;
+    if !cfg!(target_os = "linux") {
+        return Some(Err(
+            "desktop entries are a Linux feature; this platform starts the launcher directly"
+                .into(),
+        ));
+    }
+    let Some(folder) = desktop_entry::applications(
+        std::env::var_os("XDG_DATA_HOME").map(Into::into),
+        std::env::var_os("HOME").map(Into::into),
+    ) else {
+        return Some(Err("neither XDG_DATA_HOME nor HOME is set".into()));
+    };
+    Some(if install {
+        desktop_entry::install(layout::root(), &folder)
+            .map(|file| format!("Installed {}", file.display()))
+            .map_err(|e| format!("Cannot install the desktop entry: {e}"))
+    } else {
+        desktop_entry::remove(&folder)
+            .map(|removed| {
+                let found = if removed { "Removed" } else { "There was no" };
+                format!("{found} {}", folder.join(desktop_entry::FILE).display())
+            })
+            .map_err(|e| format!("Cannot remove the desktop entry: {e}"))
+    })
+}
+
 fn main() {
+    match menu_entry() {
+        Some(Ok(message)) => {
+            println!("{message}");
+            return;
+        }
+        Some(Err(message)) => {
+            layout::log(&format!("Launcher: {message}"));
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
     if let Err(e) = launch() {
         layout::log(&format!("Launcher failed: {e}"));
         eprintln!("{e}");
@@ -22,6 +72,12 @@ fn main() {
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let smoke = std::env::args().any(|arg| arg == "--check-webview");
     layout::ensure()?;
+    // The clickable entry next to the launcher follows the folder when it moves.
+    if cfg!(target_os = "linux")
+        && let Err(e) = desktop_entry::refresh(layout::root())
+    {
+        layout::log(&format!("Launcher: desktop entry not updated: {e}"));
+    }
     let port = runtime::config().map_err(std::io::Error::other)?.port;
     let running = http::request(port, "GET", "/health", "")
         .ok()

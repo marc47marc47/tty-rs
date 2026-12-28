@@ -3,6 +3,7 @@
 mod app;
 use serial_assistant_rust::{layout, protocol};
 mod codec;
+mod connection_ui;
 mod legacy;
 #[cfg(windows)]
 mod port;
@@ -13,15 +14,30 @@ mod settings;
 #[cfg(test)]
 #[path = "../test/support/ssh.rs"]
 mod ssh_fixture;
+mod ssh_form;
+#[cfg(test)]
+mod terminal_input_tests;
+mod terminal_select;
 mod terminal_view;
+mod transfer_ui;
 mod transport;
 mod ui;
+mod ui_check;
+#[cfg(test)]
+mod ui_tests;
 mod wave;
 mod worker;
+mod worker_transfer;
 mod workspace;
+mod workspace_transfer;
 mod workspace_ui;
 
 fn main() -> eframe::Result {
+    // `--rz` / `--sz FILE…`: act as the built-in ZMODEM programs on stdin/stdout.
+    let arguments: Vec<String> = std::env::args().collect();
+    if let Some(code) = serial_assistant_rust::lrzsz::from_app_arguments(&arguments) {
+        std::process::exit(code);
+    }
     if std::env::args().any(|arg| arg == "--mcp") {
         if let Err(e) = protocol::stdio() {
             eprintln!("{e}");
@@ -32,7 +48,7 @@ fn main() -> eframe::Result {
     if let Err(e) = layout::ensure() {
         eprintln!("Directory setup failed: {e}");
     }
-    let preview = std::env::args().any(|arg| arg == "--preview");
+    let preview = std::env::args().any(|arg| matches!(arg.as_str(), "--preview" | "--check-ui"));
     let pinned = !preview
         && settings::Settings::read()
             .map(|s| s.pinned)

@@ -4,6 +4,7 @@ Includes the full lockfile graph conservatively (also build/dev/other OS crates)
 No source code, credentials, registry paths or developer paths enter the package.
 """
 import json
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +12,10 @@ import sys
 
 
 def collect(destination):
+    supplements = Path(__file__).resolve().parent.parent / "assets/dependency-licenses"
+    provenance_path = supplements / "provenance.json"
+    supplement_list = json.loads(provenance_path.read_text(encoding="utf-8")) if provenance_path.exists() else []
+    supplement_index = {(p["name"], p["version"]): p["texts"] for p in supplement_list}
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version", "1", "--features", "webview"],
         encoding="utf-8",
@@ -27,6 +32,7 @@ def collect(destination):
             raise RuntimeError("Cargo source paths are unavailable; use native Windows Python on Windows (TTY_RS_PYTHON).")
         target = destination / f"{package['name']}-{package['version']}"
         texts = []
+        upstream_texts = []
         for path in source.rglob("*"):
             if not path.is_file():
                 continue
@@ -44,6 +50,16 @@ def collect(destination):
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, output)
             texts.append(relative.as_posix())
+        if not texts:
+            for record in supplement_index.get((package["name"], package["version"]), []):
+                legal_path = supplements / record["file"]
+                if hashlib.sha256(legal_path.read_bytes()).hexdigest() != record["sha256"]:
+                    raise RuntimeError(f"Supplement hash mismatch: {legal_path}")
+                target.mkdir(parents=True, exist_ok=True)
+                output = target / legal_path.name
+                shutil.copyfile(legal_path, output)
+                texts.append(output.name)
+                upstream_texts.append(record)
         # Some published crates omit legal text; retain their shipped README and
         # declaration, and report the gap for review instead of inventing a license.
         if not texts:
@@ -55,6 +71,7 @@ def collect(destination):
             "name": package["name"], "version": package["version"],
             "license": package["license"], "authors": package["authors"],
             "repository": package["repository"], "texts": sorted(texts),
+            "upstream_texts": upstream_texts,
             "source": f"https://crates.io/api/v1/crates/{package['name']}/{package['version']}/download",
         })
     (destination / "inventory.json").write_text(json.dumps(inventory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

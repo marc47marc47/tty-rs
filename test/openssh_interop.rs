@@ -106,6 +106,7 @@ async fn openssh_interop_real_server_key_auth_pty_resize_and_exit() {
                 }
             }
             Notice::Error { message, .. } => panic!("OpenSSH interoperability failed: {message}"),
+            Notice::Transfer { .. } => {}
         }
     }
     assert_eq!(exit, Some(17));

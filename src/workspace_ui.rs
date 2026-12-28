@@ -1,112 +1,174 @@
-use crate::{app::App, workspace::Workspace};
-use eframe::egui::{self, TextEdit, Ui};
+use crate::{
+    app::App,
+    transfer_ui::{TransferState, human},
+    workspace::Workspace,
+};
+use eframe::egui::{self, Color32, Sense, TextEdit, Ui};
 use serial_assistant_rust::{
     session::{Command, State},
     session_prompt::{Answer, PromptKind, Secret, Trust},
+    ssh_client::Profile,
+    zmodem_transfer::Request,
 };
 use std::time::{Duration, Instant};
 
-pub fn ssh(workspace: &mut Workspace, ui: &mut Ui) {
-    {
-        ui.horizontal(|ui| {
-            ui.label("已儲存設定");
-            egui::ComboBox::from_id_salt("ssh-profiles")
-                .selected_text(&workspace.draft.name)
-                .show_ui(ui, |ui| {
-                    for profile in &workspace.saved {
-                        if ui.selectable_label(false, &profile.name).clicked() {
-                            workspace.draft = profile.clone();
-                        }
-                    }
-                });
-        });
+/// Tab caption: a name the user chose, otherwise `user@host`.
+pub fn tab_title(profile: &Profile) -> String {
+    let name = profile.name.trim();
+    if name.is_empty() || name == "SSH" {
+        format!("{}@{}", profile.user, profile.host)
+    } else {
+        name.to_owned()
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("名稱");
-        ui.add(TextEdit::singleline(&mut workspace.draft.name).desired_width(90.0));
-        ui.label("主機");
-        ui.add(TextEdit::singleline(&mut workspace.draft.host).desired_width(160.0));
-        ui.label("埠");
-        ui.add(egui::DragValue::new(&mut workspace.draft.port).range(1..=65535));
-        ui.label("使用者");
-        ui.add(TextEdit::singleline(&mut workspace.draft.user).desired_width(110.0));
-        if ui.button("新建 SSH 連線").clicked() {
-            workspace.connect();
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("OpenSSH 私鑰（留空使用密碼）");
-        ui.add(TextEdit::singleline(&mut workspace.draft.key_path).desired_width(300.0));
-        if ui.button("選擇私鑰").clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_file()
-        {
-            workspace.draft.key_path = path.to_string_lossy().into();
-        }
-        if ui.button("儲存連線設定").clicked()
-            && let Err(e) = workspace.save()
-        {
-            workspace.error = Some(e);
-        }
-    });
-    if let Some(error) = workspace.error.clone() {
-        ui.colored_label(egui::Color32::LIGHT_RED, error);
-        if ui.button("關閉提示").clicked() {
-            workspace.error = None;
-        }
+}
+
+/// Colour of the status dot shown in front of a session tab.
+pub fn state_color(state: State) -> Color32 {
+    match state {
+        State::Ready => Color32::from_rgb(53, 208, 127),
+        State::Failed => Color32::from_rgb(241, 76, 76),
+        State::Closed | State::Disconnected => Color32::from_rgb(154, 154, 154),
+        _ => Color32::from_rgb(229, 192, 80),
     }
-    ui.horizontal_wrapped(|ui| {
+}
+
+fn ended(state: State) -> bool {
+    matches!(state, State::Closed | State::Failed)
+}
+
+pub fn ssh(app: &mut App, ui: &mut Ui) {
+    let App {
+        workspace,
+        settings,
+        ..
+    } = app;
+    let mut close = None;
+    let mut remove = None;
+    let mut reconnect = None;
+    let strip = ui.horizontal(|ui| {
         for tab in &workspace.tabs {
-            ui.selectable_value(
-                &mut workspace.selected,
-                Some(tab.identity),
-                format!("{} #{}", tab.profile.name, tab.identity.session.value()),
-            );
+            let id = tab.identity;
+            let state = workspace
+                .manager
+                .get(id.session)
+                .map_or(State::Closed, |s| s.state);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // As tall as the buttons beside it, so the dot is centred on the row.
+                let height = ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y;
+                let (dot, _) = ui.allocate_exact_size(
+                    egui::vec2(10.0, height.max(ui.spacing().interact_size.y)),
+                    Sense::hover(),
+                );
+                ui.painter()
+                    .circle_filled(dot.center(), 4.5, state_color(state));
+                let mut title = tab_title(&tab.profile);
+                if tab.transfer.is_some() {
+                    title.push_str("（傳輸）");
+                }
+                ui.selectable_value(&mut workspace.selected, Some(id), title)
+                    .on_hover_text(format!("#{} {state:?}", id.session.value()));
+                if ui.small_button("×").clicked() {
+                    if ended(state) {
+                        remove = Some(id);
+                    } else {
+                        close = Some(id);
+                    }
+                }
+            });
         }
+        if ui.button("+").on_hover_text("新增 SSH 連線").clicked() {
+            workspace.form_open = !workspace.form_open;
+        }
+        let finished = workspace.selected.filter(|id| {
+            workspace
+                .manager
+                .get(id.session)
+                .is_some_and(|s| ended(s.state))
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(id) = finished
+                && ui.button("重新連線").clicked()
+            {
+                reconnect = Some(id);
+            }
+            // The free part of the strip carries the keyboard hint: a tooltip on the
+            // strip as a whole only appeared in the gaps between its widgets.
+            ui.allocate_response(ui.available_size(), Sense::hover())
+                .on_hover_text("選取即複製，雙擊選字、三擊選行；貼上：滑鼠右鍵、Shift+Insert 或 Ctrl+Shift+V；Ctrl+Shift+C 複製選取或整頁");
+        });
     });
+    let form_position = strip.response.rect.left_bottom() + egui::vec2(120.0, 8.0);
+    crate::ssh_form::show(workspace, ui.ctx(), form_position);
+    if let Some(id) = close {
+        workspace.cancel(id);
+    }
+    if let Some(id) = remove {
+        workspace.remove(id);
+        return;
+    }
+    if let Some(id) = reconnect {
+        workspace.reconnect(id);
+        return;
+    }
     let Some(id) = workspace.selected else {
-        ui.label("新增連線後，在終端區按一下取得鍵盤焦點。登入內容不寫入 log 或 MCP。");
+        if !workspace.form_open && ui.button("新增 SSH 連線").clicked() {
+            workspace.form_open = true;
+        }
         return;
     };
     let Some(state) = workspace.manager.get(id.session).map(|s| s.state) else {
         return;
     };
-    let mut close = false;
-    let mut remove = false;
-    let mut reconnect = false;
-    ui.horizontal(|ui| {
-        ui.label(format!("#{}, {state:?}", id.session.value()));
-        if matches!(state, State::Closed | State::Failed) {
-            reconnect = ui.button("重新連線").clicked();
-            remove = ui.button("移除此分頁").clicked();
-        } else {
-            close = ui.button("關閉連線").clicked();
+    // An offer is answered once, through the native file dialog.
+    let asked = egui::Id::unique(("transfer-asked", id.session.value(), id.generation));
+    let offered = workspace
+        .tabs
+        .iter()
+        .find(|t| t.identity == id)
+        .and_then(|t| match t.transfer {
+            Some(TransferState::Offered(direction)) => Some(direction),
+            _ => None,
+        });
+    match offered {
+        Some(direction) => {
+            if !ui
+                .ctx()
+                .data_mut(|d| d.get_temp::<bool>(asked).unwrap_or(false))
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(asked, true));
+                match crate::transfer_ui::ask(direction, &settings.download_dir) {
+                    Some(request) => {
+                        if let Request::Download(directory) = &request {
+                            settings.download_dir = directory.to_string_lossy().into();
+                        }
+                        workspace.answer_transfer(id, request);
+                    }
+                    None => workspace.cancel_transfer(id),
+                }
+            }
         }
-        ui.label("複製：選取後 Ctrl+C；整頁：Ctrl+Shift+C；貼上：Ctrl+V");
-    });
-    if close {
-        workspace.cancel(id);
-    }
-    if reconnect {
-        workspace.reconnect(id);
-        return;
-    }
-    if remove {
-        workspace.remove(id);
-        return;
+        None => ui.ctx().data_mut(|d| d.remove::<bool>(asked)),
     }
     let any_prompt = workspace.tabs.iter().any(|t| t.pending.is_some());
+    let form_open = workspace.form_open;
     let Some(tab) = workspace.tabs.iter_mut().find(|t| t.identity == id) else {
         return;
     };
-    if let Some(error) = &tab.error {
-        ui.colored_label(egui::Color32::LIGHT_RED, error);
-    }
+    // Keystrokes during a transfer would corrupt the protocol stream.
+    let enabled = state == State::Ready && !any_prompt && tab.transfer.is_none();
     let output = crate::terminal_view::view(
         ui,
         &mut tab.terminal,
         format!("ssh-{}-{}", id.session.value(), id.generation),
-        state == State::Ready && !any_prompt,
+        enabled,
     );
+    // The terminal has the keyboard whenever nothing else asked for it, so typing
+    // works right after logging in without a click.
+    if enabled && !form_open && ui.memory(|memory| memory.focused().is_none()) {
+        ui.memory_mut(|memory| memory.request_focus(output.widget));
+    }
     let current = tab.terminal.screen().size();
     if let Some(error) = output.error {
         tab.error = Some(error);
@@ -129,23 +191,76 @@ pub fn ssh(workspace: &mut Workspace, ui: &mut Ui) {
             ui.ctx().data_mut(|d| d.insert_temp(key, Instant::now()));
         }
     }
-    for data in output.input {
-        workspace.send_selected(data);
+    // One write per frame: keys pressed together travel in a single packet.
+    let input = output.input.concat();
+    if !input.is_empty() {
+        workspace.send_selected(input);
+    }
+}
+
+/// Bottom status line of the SSH tab: endpoint, state, size, traffic and errors.
+pub fn status(workspace: &mut Workspace, ui: &mut Ui) {
+    let mut cancel = None;
+    ui.horizontal_wrapped(|ui| {
+        let selected = workspace.selected.and_then(|id| {
+            let session = workspace.manager.get(id.session)?;
+            Some((id, session.state, session.received, session.sent))
+        });
+        match selected {
+            Some((id, state, received, sent)) => {
+                if let Some(tab) = workspace.tabs.iter_mut().find(|t| t.identity == id) {
+                    let (rows, columns) = tab.terminal.screen().size();
+                    ui.label(format!(
+                        "{}@{}:{} · {state:?} · {}×{} · 接收 {}  發送 {}",
+                        tab.profile.user,
+                        tab.profile.host,
+                        tab.profile.port,
+                        columns,
+                        rows,
+                        human(received),
+                        human(sent)
+                    ));
+                    if let Some(transfer) = &tab.transfer {
+                        ui.separator();
+                        if crate::transfer_ui::status(ui, transfer) {
+                            cancel = Some(id);
+                        }
+                    } else if let Some(notice) = &tab.notice {
+                        ui.separator();
+                        ui.label(notice);
+                    }
+                    if let Some(error) = tab.error.clone() {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                        if ui.small_button("×").on_hover_text("關閉提示").clicked() {
+                            tab.error = None;
+                        }
+                    }
+                }
+            }
+            None => {
+                ui.label("尚未建立 SSH 連線");
+            }
+        }
+        if let Some(error) = workspace.error.clone() {
+            ui.colored_label(Color32::LIGHT_RED, error);
+            if ui.small_button("×").on_hover_text("關閉提示").clicked() {
+                workspace.error = None;
+            }
+        }
+    });
+    if let Some(id) = cancel {
+        workspace.cancel_transfer(id);
     }
 }
 
 pub fn raw(app: &mut App, ui: &mut Ui) {
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(
-            &mut app.workspace.raw_terminal_enabled,
-            "互動終端模式（回覆終端查詢）",
-        );
-        ui.label("此頁輸入直接送往目前串口／TCP，略過 HEX、CRC 與附加 CRLF。");
-    });
+    ui.checkbox(&mut app.workspace.raw_terminal_enabled, "互動終端")
+        .on_hover_text("回覆終端查詢。此頁輸入直接送往目前串口／TCP，略過 HEX、CRC 與附加 CRLF。");
     let enabled = app.connected
         && !app.workspace.tabs.iter().any(|t| t.pending.is_some())
         && !app.busy
         && !app.file_sending
+        && app.transfer.is_none()
         && app.schedule.is_none()
         && app.settings.mode != "UDP";
     let output =
@@ -165,6 +280,28 @@ pub fn raw(app: &mut App, ui: &mut Ui) {
         if app.command(crate::worker::Command::Write(data)) {
             app.busy = true;
         }
+    }
+}
+
+/// Answers an rz/sz offer on the serial/TCP connection once, through the native dialog.
+pub fn raw_offer(app: &mut App, ctx: &egui::Context) {
+    let asked = egui::Id::unique("raw-transfer-asked");
+    let Some(TransferState::Offered(direction)) = app.transfer else {
+        ctx.data_mut(|d| d.remove::<bool>(asked));
+        return;
+    };
+    if ctx.data_mut(|d| d.get_temp::<bool>(asked).unwrap_or(false)) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(asked, true));
+    match crate::transfer_ui::ask(direction, &app.settings.download_dir) {
+        Some(request) => {
+            if let Request::Download(directory) = &request {
+                app.settings.download_dir = directory.to_string_lossy().into();
+            }
+            app.answer_transfer(request);
+        }
+        None => app.cancel_transfer(),
     }
 }
 
@@ -207,10 +344,11 @@ pub fn prompts(workspace: &mut Workspace, ctx: &egui::Context) {
                             response.request_focus();
                             ui.ctx().data_mut(|d| d.insert_temp(focus_id, true));
                         }
-                        if ui.button("登入").clicked()
-                            || (response.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
+                        // A single-line field gives up focus on the frame Enter is pressed,
+                        // so "has focus and Enter" never holds; "lost focus by Enter" does.
+                        let entered =
+                            response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button("登入").clicked() || entered {
                             answers.push((
                                 id,
                                 Answer::Credentials(Secret::new(std::mem::take(
@@ -230,5 +368,43 @@ pub fn prompts(workspace: &mut Workspace, ctx: &egui::Context) {
     }
     for (id, answer) in answers {
         workspace.answer(id, answer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ssh_tab_title_prefers_custom_name() {
+        let profile = |name: &str| Profile {
+            name: name.into(),
+            user: "root".into(),
+            host: "h".into(),
+            ..Default::default()
+        };
+        assert_eq!(tab_title(&profile("SSH")), "root@h");
+        assert_eq!(tab_title(&profile("  ")), "root@h");
+        assert_eq!(tab_title(&profile("build")), "build");
+    }
+    #[test]
+    fn ssh_state_color_table() {
+        let green = Color32::from_rgb(53, 208, 127);
+        let red = Color32::from_rgb(241, 76, 76);
+        let gray = Color32::from_rgb(154, 154, 154);
+        let yellow = Color32::from_rgb(229, 192, 80);
+        for (state, expected) in [
+            (State::Disconnected, gray),
+            (State::Connecting, yellow),
+            (State::Listening, yellow),
+            (State::AwaitingHostTrust, yellow),
+            (State::Authenticating, yellow),
+            (State::OpeningPty, yellow),
+            (State::Ready, green),
+            (State::Closing, yellow),
+            (State::Closed, gray),
+            (State::Failed, red),
+        ] {
+            assert_eq!(state_color(state), expected, "{state:?}");
+        }
     }
 }

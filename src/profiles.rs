@@ -1,6 +1,6 @@
 use crate::ssh_client::Profile;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
 pub struct Book {
@@ -20,11 +20,8 @@ impl Book {
         if !path.exists() {
             return Ok(Self::default());
         }
-        if fs::metadata(path).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
-            return Err("工作階段設定超過1MiB".into());
-        }
         let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            serde_json::from_slice(&crate::storage::read_limited(path, 1024 * 1024)?)
                 .map_err(|e| e.to_string())?;
         if value["version"] != 1 {
             return Err("不支援的工作階段設定版本，未覆寫設定".into());
@@ -68,6 +65,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn profiles_migration_idempotence_and_damaged_file_preservation() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tmp/profile-test");

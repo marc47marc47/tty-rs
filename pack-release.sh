@@ -11,7 +11,7 @@ stage=$(mktemp -d "$TTY_RS_HOME/tmp/package.XXXXXXXX")
 release="$stage/$name"
 mkdir -p "$release"/{bin,etc,data,test,tmp,logs,assets}
 suffix=""; [[ "$platform" != windows ]] || suffix=.exe
-cp "bin/serial-assistant-rust$suffix" "$release/bin/"
+cp "bin/serial-assistant-rust$suffix" "bin/rzsz$suffix" "$release/bin/"
 if [[ "$platform" == macos ]]; then cp -R tty-rs.app "$release/"; else cp "tty-rs$suffix" "$release/"; fi
 cp etc/app.json etc/settings.example.json "$release/etc/"
 cp assets/icon.png "$release/assets/"

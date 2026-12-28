@@ -40,28 +40,53 @@ pub fn ensure() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Name of the desktop program in log file names.
+pub const PROGRAM: &str = "tty-rs";
+
 pub fn log(message: &str) {
+    log_to(PROGRAM, message);
+}
+
+/// Appends a line to `logs/<program>_YYYYMMDD.log`.
+pub fn log_to(program: &str, message: &str) {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = WRITER.lock() else {
+        return;
+    };
     let _ = fs::create_dir_all(root().join("logs"));
     let now = Local::now();
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(
         root()
             .join("logs")
-            .join(format!("tty-rs_{}.log", now.format("%Y%m%d"))),
+            .join(format!("{program}_{}.log", now.format("%Y%m%d"))),
     ) {
-        let _ = writeln!(
-            file,
-            "{} {}",
+        let line = format!(
+            "{} {}\n",
             now.format("%Y-%m-%d %H:%M:%S%.3f"),
             message.replace(['\r', '\n'], " ")
         );
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
 pub fn logs(lines: usize) -> Result<String, String> {
+    logs_of(PROGRAM, lines)
+}
+
+/// Tail of today's log of one program of this installation.
+pub fn logs_of(program: &str, lines: usize) -> Result<String, String> {
     use std::io::{Read, Seek, SeekFrom};
+    // The name becomes part of a file name: no separators, dots or drive letters.
+    if program.is_empty()
+        || !program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("Unknown program".into());
+    }
     let path = root()
         .join("logs")
-        .join(format!("tty-rs_{}.log", Local::now().format("%Y%m%d")));
+        .join(format!("{program}_{}.log", Local::now().format("%Y%m%d")));
     if !path.exists() {
         return Ok(String::new());
     }
@@ -70,8 +95,35 @@ pub fn logs(lines: usize) -> Result<String, String> {
     file.seek(SeekFrom::Start(len.saturating_sub(256_000)))
         .map_err(|e| e.to_string())?;
     let mut bytes = vec![];
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    file.take(256_000)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
     let rows: Vec<_> = text.lines().collect();
     Ok(rows[rows.len().saturating_sub(lines.min(1000))..].join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn layout_log_names_follow_program() {
+        let marker = format!("layout-test-{}", std::process::id());
+        log_to("layout-check", &marker);
+        let file = root().join("logs").join(format!(
+            "layout-check_{}.log",
+            Local::now().format("%Y%m%d")
+        ));
+        assert!(file.is_file());
+        assert!(logs_of("layout-check", 10).unwrap().contains(&marker));
+        assert!(
+            !logs(1000).unwrap().contains(&marker),
+            "logs are per program"
+        );
+        let _ = fs::remove_file(file);
+        assert_eq!(logs_of("layout-check", 10).unwrap(), "");
+        for name in ["", "../tty-rs", "a/b", "a\\b", "C:x", "tty-rs.log", "a b"] {
+            assert!(logs_of(name, 10).is_err(), "{name:?}");
+        }
+    }
 }

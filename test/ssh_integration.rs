@@ -135,6 +135,7 @@ async fn ssh_integration_password_pty_resize_terminal_exit_and_secret_separation
                 }
             }
             Notice::Error { message, .. } => panic!("SSH failed: {message}"),
+            Notice::Transfer { .. } => {}
         }
     }
     assert!(exited);
@@ -255,6 +256,7 @@ async fn login(
                 }
             }
             Notice::Error { message, .. } => return Err(message),
+            Notice::Transfer { .. } => {}
         }
     }
 }
@@ -349,6 +351,239 @@ async fn ssh_integration_full_receive_queue_does_not_block_cancellation() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_integration_authentication_and_pty_failures_never_become_ready() {
+    use ssh_fixture::Mode;
+    for (mode, password, missing_key) in [
+        (Mode::Normal, "incorrect-password", false),
+        (Mode::Normal, "", true),
+        (Mode::RejectPty, PASSWORD, false),
+        (Mode::RejectShell, PASSWORD, false),
+    ] {
+        let (port, server, task) = ssh_fixture::fixture_with(mode).await;
+        let known = path("failure");
+        let (mut manager, id) = prepare();
+        let mut conn = ssh_client::start(
+            &tokio::runtime::Handle::current(),
+            Profile {
+                host: "127.0.0.1".into(),
+                port,
+                user: "tester".into(),
+                key_path: if missing_key {
+                    known.with_file_name("missing-key").to_string_lossy().into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            },
+            id,
+            manager.get(id.session).unwrap().cancellation(),
+            known.clone(),
+        );
+        let error = login(&mut manager, id, &mut conn, password)
+            .await
+            .unwrap_err();
+        assert_ne!(manager.get(id.session).unwrap().state, State::Ready);
+        if !password.is_empty() {
+            assert!(!error.contains(password));
+        }
+        assert!(!known.exists());
+        if missing_key {
+            assert_eq!(server.auth.load(Ordering::Relaxed), 0);
+        }
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_integration_cancel_credentials_and_unanswered_pty() {
+    use ssh_fixture::Mode;
+    for target in [State::Authenticating, State::OpeningPty] {
+        let (port, _, task) = ssh_fixture::fixture_with(Mode::StallPty).await;
+        let known = path("cancel-stage");
+        let (mut manager, id) = prepare();
+        let mut conn = ssh_client::start(
+            &tokio::runtime::Handle::current(),
+            Profile {
+                host: "127.0.0.1".into(),
+                port,
+                user: "tester".into(),
+                ..Default::default()
+            },
+            id,
+            manager.get(id.session).unwrap().cancellation(),
+            known,
+        );
+        loop {
+            match next(&mut conn).await {
+                Notice::Event(event) => {
+                    let state = if let Event::State(state) = event.event {
+                        Some(state)
+                    } else {
+                        None
+                    };
+                    manager.apply(event).unwrap();
+                    if state == Some(target) {
+                        break;
+                    }
+                }
+                Notice::Prompt { kind, reply, .. } => {
+                    let answer = if kind == PromptKind::HostTrust {
+                        Answer::Trust(Trust::Once)
+                    } else {
+                        Answer::Credentials(Secret::new(PASSWORD.into()))
+                    };
+                    reply.send(answer).unwrap();
+                }
+                Notice::Error { message, .. } => panic!("unexpected failure: {message}"),
+                Notice::Transfer { .. } => {}
+            }
+        }
+        manager.close(id.session).unwrap();
+        let started = Instant::now();
+        while conn.completion().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_integration_handshake_timeout_and_connect_cancel() {
+    for cancel in [true, false] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (manager, id) = prepare();
+        let mut conn = ssh_client::start(
+            &tokio::runtime::Handle::current(),
+            Profile {
+                host: "127.0.0.1".into(),
+                port,
+                user: "tester".into(),
+                ..Default::default()
+            },
+            id,
+            manager.get(id.session).unwrap().cancellation(),
+            path("handshake"),
+        );
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        if cancel {
+            manager.get(id.session).unwrap().cancellation().cancel();
+        }
+        let notice = tokio::time::timeout(
+            Duration::from_secs(if cancel { 5 } else { 17 }),
+            conn.events.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if cancel {
+            assert!(matches!(
+                notice,
+                Notice::Event(Envelope {
+                    event: Event::State(State::Closed),
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(notice, Notice::Error { .. }));
+            assert!(started.elapsed() >= Duration::from_secs(14));
+        }
+        drop(socket);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_integration_wake_called_for_every_notice() {
+    let (port, _server, task) = fixture().await;
+    let known = path("wake");
+    let (mut manager, id) = prepare();
+    let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let mut conn = ssh_client::start_with(
+        &tokio::runtime::Handle::current(),
+        Profile {
+            host: "127.0.0.1".into(),
+            port,
+            user: "tester".into(),
+            ..Default::default()
+        },
+        id,
+        manager.get(id.session).unwrap().cancellation(),
+        known,
+        std::sync::Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let mut notices = 0usize;
+    loop {
+        match next(&mut conn).await {
+            Notice::Prompt {
+                identity,
+                kind,
+                reply,
+                ..
+            } => {
+                notices += 1;
+                let ticket = manager
+                    .issue_prompt(identity, kind, Instant::now())
+                    .unwrap();
+                let answer = if kind == PromptKind::HostTrust {
+                    Answer::Trust(Trust::Once)
+                } else {
+                    Answer::Credentials(Secret::new(PASSWORD.into()))
+                };
+                reply
+                    .send(
+                        manager
+                            .answer_prompt(ticket, answer, Instant::now())
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            Notice::Event(event) => {
+                notices += 1;
+                let ready = matches!(event.event, Event::State(State::Ready));
+                manager.apply(event).unwrap();
+                if ready {
+                    break;
+                }
+            }
+            Notice::Error { message, .. } => panic!("SSH failed: {message}"),
+            Notice::Transfer { .. } => {}
+        }
+    }
+    // The wake runs right after the send that delivered the notice.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(notices >= 4, "expected trust, login and state notices");
+    assert!(
+        wakes.load(Ordering::Relaxed) >= notices,
+        "{} wakes for {notices} notices",
+        wakes.load(Ordering::Relaxed)
+    );
+    manager.close(id.session).unwrap();
     drop(conn);
     tokio::time::timeout(Duration::from_secs(5), task)
         .await

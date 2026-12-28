@@ -39,7 +39,35 @@ pub struct App {
     pub preview: bool,
     pub started: Instant,
     pub skip_save: bool,
+    pub ui_frames: u64,
+    /// rz/sz transfer on the serial/TCP connection.
+    pub transfer: Option<crate::transfer_ui::TransferState>,
+    /// Outcome of the last rz/sz transfer on that connection, for diagnostics.
+    pub last_transfer: Option<crate::transfer_ui::Finished>,
+    /// Serial framing row (data bits, parity, ...) is expanded.
+    pub advanced: bool,
+    /// Checksum settings row of the send panel is expanded.
+    pub checksum_open: bool,
+    /// The port menu was open last frame; refresh happens on the opening edge.
+    pub ports_menu_open: bool,
+    ui_check: Option<crate::ui_check::Check>,
+    last_publish: Instant,
     monitor: Option<serial_assistant_rust::runtime::Service>,
+}
+
+const TRANSFER_BUSY: &str = "檔案傳輸中，請先等待完成或取消。";
+
+/// Diagnostics snapshots are rebuilt at most this often.
+const PUBLISH_PERIOD: Duration = Duration::from_millis(200);
+
+/// True (and `last` advances) once `period` has passed since `last`.
+fn due(last: &mut Instant, now: Instant, period: Duration) -> bool {
+    if now.saturating_duration_since(*last) >= period {
+        *last = now;
+        true
+    } else {
+        false
+    }
 }
 
 pub struct Schedule {
@@ -125,8 +153,29 @@ impl App {
             preview,
             started: Instant::now(),
             skip_save: false,
+            ui_frames: 0,
+            transfer: None,
+            last_transfer: None,
+            advanced: false,
+            checksum_open: false,
+            ports_menu_open: false,
+            ui_check: crate::ui_check::Check::requested(),
+            last_publish: Instant::now()
+                .checked_sub(PUBLISH_PERIOD)
+                .unwrap_or_else(Instant::now),
         };
+        let repaint = cc.egui_ctx.clone();
+        app.workspace.wake = Some(std::sync::Arc::new(move || repaint.request_repaint()));
         app.refresh_ports();
+        if let Some(tab) = app.ui_check.as_ref().map(|check| check.tab) {
+            app.tab = tab;
+            app.workspace.draft = Default::default();
+            app.workspace.saved.clear();
+            if tab == 4 {
+                app.workspace.fixture_tab();
+            }
+            let _ = app.workspace.raw_terminal.process(b"\x1b[2J\x1b[H\x1b[32mRENDER FIXTURE - NO CONNECTION\x1b[0m\r\nUTF-8: \xe4\xb8\xad\xe6\x96\x87 e\xcc\x81\r\n\x1b[31mRED \x1b[34mBLUE \x1b[1mBOLD\x1b[0m");
+        }
         if !preview {
             crate::layout::log("Application started");
             match serial_assistant_rust::runtime::Service::start() {
@@ -135,6 +184,35 @@ impl App {
             }
         }
         app
+    }
+
+    /// Serial workers and timed sending are polled; SSH workers wake the UI themselves.
+    fn repaint_interval(&self) -> Duration {
+        if self.worker.is_some()
+            || self.schedule.is_some()
+            || self.file_sending
+            || self.ui_check.is_some()
+        {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(100)
+        }
+    }
+
+    /// Session diagnostics including the transfer state of the serial/TCP connection,
+    /// which lives in the app rather than in an SSH tab.
+    pub fn sessions_snapshot(&self) -> serde_json::Value {
+        let mut sessions = self.workspace.snapshots(self.error.as_deref());
+        let raw = self.workspace.raw.session.value();
+        if let Some(entry) = sessions
+            .as_array_mut()
+            .and_then(|list| list.iter_mut().find(|s| s["id"].as_u64() == Some(raw)))
+        {
+            entry["transfer"] = serde_json::json!(self.transfer.as_ref().map(|t| t.snapshot()));
+            entry["last_transfer"] =
+                serde_json::json!(self.last_transfer.as_ref().map(|t| t.snapshot()));
+        }
+        sessions
     }
 
     pub fn fail(&mut self, message: impl ToString) {
@@ -180,6 +258,7 @@ impl App {
         }
         self.schedule = None;
         self.worker = None;
+        self.transfer = None;
         self.connected = false;
         self.busy = false;
         self.file_sending = false;
@@ -212,6 +291,10 @@ impl App {
         }
         if self.busy || self.file_sending {
             self.fail("正在發送，請先停止或等待完成。");
+            return false;
+        }
+        if self.transfer.is_some() {
+            self.fail(TRANSFER_BUSY);
             return false;
         }
         match codec::frame(text, hex, &self.settings) {
@@ -258,6 +341,10 @@ impl App {
         }
         if self.busy {
             self.fail("請等待目前發送完成。");
+            return;
+        }
+        if self.transfer.is_some() {
+            self.fail(TRANSFER_BUSY);
             return;
         }
         let mut rows = if sequence {
@@ -317,6 +404,10 @@ impl App {
             self.fail("請等待目前發送完成。");
             return;
         }
+        if self.transfer.is_some() {
+            self.fail(TRANSFER_BUSY);
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .set_title("發送檔案（原始位元組）")
             .pick_file()
@@ -326,6 +417,37 @@ impl App {
                 self.file_sending = true;
                 self.status = "正在發送檔案".into();
             }
+        }
+    }
+
+    /// Starts the offered rz/sz transfer with the user's files or folder.
+    pub fn answer_transfer(&mut self, request: serial_assistant_rust::zmodem_transfer::Request) {
+        use crate::transfer_ui::TransferState;
+        use serial_assistant_rust::zmodem_transfer::Request;
+        let Some(TransferState::Offered(direction)) = self.transfer else {
+            return;
+        };
+        let command = match request {
+            Request::Upload(paths) => Command::Upload(paths),
+            Request::Download(directory) => Command::Download(directory),
+        };
+        if self.command(command) {
+            self.transfer = Some(TransferState::Active {
+                direction,
+                progress: None,
+                started: Instant::now(),
+            });
+        } else {
+            self.cancel_transfer();
+        }
+    }
+
+    /// Declines an offer or stops a running transfer; the worker confirms with an event.
+    pub fn cancel_transfer(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker
+                .cancel_transfer
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -412,9 +534,28 @@ impl App {
         codec::append_bounded(&mut self.trace, &line, 200_000);
     }
 
-    pub fn poll(&mut self) {
+    /// Returns true when the event budget was used up and more may be queued.
+    pub fn poll(&mut self) -> bool {
         // A finite budget keeps rendering responsive at high receive rates.
-        for _ in 0..4 {
+        if let Some(worker) = &self.worker {
+            // rz/sz starts are only looked for while the interactive terminal is in use.
+            worker.zmodem.store(
+                self.workspace.raw_terminal_enabled && self.settings.mode != "UDP",
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let started = Instant::now();
+        let (mut events, mut bytes_seen, mut more) = (0usize, 0usize, false);
+        loop {
+            if events > 0
+                && (events >= crate::workspace::POLL_NOTICES
+                    || bytes_seen >= crate::workspace::POLL_BYTES
+                    || started.elapsed() >= self.workspace.poll_time)
+            {
+                more = true;
+                break;
+            }
+            events += 1;
             let Some(worker) = &self.worker else {
                 break;
             };
@@ -454,6 +595,7 @@ impl App {
                     self.status = format!("TCP Server {} 等待連線", self.settings.local_address);
                 }
                 Event::Received(bytes) => {
+                    bytes_seen += bytes.len();
                     let replies = self.workspace.raw_data(&bytes);
                     if !replies.is_empty() && self.schedule.is_none() && !self.file_sending {
                         self.command(Command::TerminalReply(
@@ -497,6 +639,56 @@ impl App {
                         self.status = "檔案發送完成".into();
                     }
                 }
+                Event::TransferOffer(direction) => {
+                    if self.schedule.is_some() || self.file_sending || self.busy {
+                        self.cancel_transfer();
+                        self.fail("正在發送，已拒絕檔案傳輸。");
+                    } else {
+                        self.transfer = Some(crate::transfer_ui::TransferState::Offered(direction));
+                    }
+                }
+                Event::TransferProgress(progress) => {
+                    if let Some(state) = &mut self.transfer {
+                        state.update(progress);
+                    }
+                }
+                Event::TransferDone {
+                    ending,
+                    files,
+                    wire_in,
+                    wire_out,
+                } => {
+                    // Counted only: transfer bytes never reach the receive view,
+                    // waveform, trace, capture file or log.
+                    let _ =
+                        self.workspace
+                            .manager
+                            .apply(serial_assistant_rust::session::Envelope {
+                                identity: self.workspace.raw,
+                                event: serial_assistant_rust::session::Event::Counted {
+                                    received: wire_in,
+                                    sent: wire_out,
+                                },
+                            });
+                    self.received += wire_in;
+                    self.transmitted += wire_out;
+                    // A transfer this side refused has no state and stays silent.
+                    if let Some(state) = self.transfer.take() {
+                        let direction = state.direction();
+                        self.status = crate::transfer_ui::summary(&ending, &files, direction);
+                        self.last_transfer = Some(crate::transfer_ui::Finished::new(
+                            direction, &ending, &files,
+                        ));
+                        if !self.preview {
+                            crate::workspace_transfer::record(
+                                self.workspace.raw,
+                                &format!("{direction:?}"),
+                                &ending,
+                                &files,
+                            );
+                        }
+                    }
+                }
                 Event::Error(e) => {
                     self.disconnect();
                     self.status = "收發已停止".into();
@@ -506,12 +698,12 @@ impl App {
             }
         }
         if self.busy {
-            return;
+            return more;
         }
         if let Some(mut schedule) = self.schedule.take() {
             if Instant::now() < schedule.next {
                 self.schedule = Some(schedule);
-                return;
+                return more;
             }
             let (text, hex, delay) = if schedule.rows.is_empty() {
                 (
@@ -530,13 +722,16 @@ impl App {
                 self.schedule = Some(schedule);
             }
         }
+        more
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.poll();
-        self.workspace.poll();
+        let more = self.poll();
+        if self.workspace.poll() || more {
+            ctx.request_repaint();
+        }
         if let Some(monitor) = &self.monitor {
             use std::sync::atomic::Ordering;
             if monitor.shared.show.swap(false, Ordering::Relaxed) {
@@ -546,9 +741,16 @@ impl eframe::App for App {
             if monitor.shared.shutdown.swap(false, Ordering::Relaxed) {
                 match self.settings.write().and_then(|()| self.workspace.save()) {
                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(e) => crate::layout::log(&format!("Shutdown settings error: {e}")),
+                    Err(e) => {
+                        crate::layout::log(&format!("Shutdown settings error: {e}"));
+                        self.error = Some(format!("無法儲存設定並關閉：{e}"));
+                    }
                 }
             }
+        }
+        if let Some(monitor) = &self.monitor
+            && due(&mut self.last_publish, Instant::now(), PUBLISH_PERIOD)
+        {
             let text: String = self
                 .output
                 .chars()
@@ -560,7 +762,9 @@ impl eframe::App for App {
                 .collect();
             monitor.publish(serde_json::json!({
                 "program":"tty-rs", "updated_at":Local::now().to_rfc3339(),
-                "sessions":self.workspace.snapshots(self.error.as_deref()),
+                "ui_frames":self.ui_frames,
+                "viewport_visible":ctx.input(|i| i.viewport().visible()),
+                "sessions":self.sessions_snapshot(),
                 "status":self.status, "connected":self.connected, "mode":self.settings.mode,
                 "port":self.settings.port, "baud":self.settings.baud, "ports":self.ports,
                 "received":self.received, "transmitted":self.transmitted,
@@ -569,12 +773,16 @@ impl eframe::App for App {
                 "receive_text":text, "samples":self.wave.history.page(self.wave.history.end.saturating_sub(500),500)
             }));
         }
-        ctx.request_repaint_after(Duration::from_millis(25));
+        ctx.request_repaint_after(self.repaint_interval());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.ui_frames = self.ui_frames.saturating_add(1);
         let ctx = ui.ctx().clone();
-        if self.preview && self.started.elapsed() > Duration::from_secs(2) {
+        if self.preview
+            && self.ui_check.is_none()
+            && self.started.elapsed() > Duration::from_secs(2)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if ctx.input(|i| i.viewport().close_requested())
@@ -586,6 +794,9 @@ impl eframe::App for App {
             self.fail(format!("無法儲存設定：{e}"));
         }
         crate::ui::render(self, ui);
+        if let Some(check) = &mut self.ui_check {
+            check.update(&ctx);
+        }
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -602,3 +813,7 @@ impl eframe::App for App {
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "app_transfer_tests.rs"]
+mod transfer_tests;

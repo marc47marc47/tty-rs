@@ -1,6 +1,7 @@
 //! Transport-independent session ownership. No UI, credentials or network I/O.
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -63,6 +64,11 @@ pub enum Event {
     Received(Vec<u8>),
     Sent(usize),
     Exit(u32),
+    /// Traffic of a file transfer: counted, never shown or logged.
+    Counted {
+        received: u64,
+        sent: u64,
+    },
 }
 #[derive(Debug)]
 pub struct Envelope {
@@ -75,8 +81,18 @@ pub struct Envelope {
 pub enum Command {
     TerminalInput(Vec<u8>),
     RawFrame(Vec<u8>),
-    Resize { columns: u16, rows: u16 },
-    Signals { dtr: bool, rts: bool },
+    Resize {
+        columns: u16,
+        rows: u16,
+    },
+    Signals {
+        dtr: bool,
+        rts: bool,
+    },
+    /// Answers to a ZMODEM offer. They carry local paths: never format with `{:?}` into logs.
+    Upload(Vec<PathBuf>),
+    Download(PathBuf),
+    CancelTransfer,
 }
 
 #[derive(Clone, Default)]
@@ -119,6 +135,14 @@ impl Session {
             }
             Command::TerminalInput(data) | Command::RawFrame(data) if data.len() > 8192 => {
                 Err(Error::FrameTooLarge)
+            }
+            Command::Upload(_) | Command::Download(_) | Command::CancelTransfer
+                if self.kind == Kind::Udp =>
+            {
+                Err(Error::Unsupported)
+            }
+            Command::Upload(paths) if paths.is_empty() || paths.len() > 64 => {
+                Err(Error::Unsupported)
             }
             _ => Ok(()),
         }
@@ -278,6 +302,17 @@ impl Manager {
                 session.exit_code = Some(code);
                 session.state = State::Closed;
                 session.cancellation.cancel();
+            }
+            Event::Counted { received, sent } => {
+                if session.state != State::Ready {
+                    return Err(Error::NotReady);
+                }
+                let received = session
+                    .received
+                    .checked_add(received)
+                    .ok_or(Error::Overflow)?;
+                session.sent = session.sent.checked_add(sent).ok_or(Error::Overflow)?;
+                session.received = received;
             }
         }
         Ok(None)

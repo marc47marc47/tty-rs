@@ -46,6 +46,11 @@ required-features = ["webview"]
 name = "serial-assistant-rust"
 path = "src/main.rs"
 
+# Built-in rz/sz for hosts without lrzsz; uses only the library, no GUI.
+[[bin]]
+name = "rzsz"
+path = "src/rzsz.rs"
+
 [profile.release]
 lto = "thin"
 strip = true
@@ -61,3 +66,23 @@ path = "test/session_contract.rs"
 [[test]]
 name = "openssh_interop"
 path = "test/openssh_interop.rs"
+
+[[test]]
+name = "zmodem_loopback"
+path = "test/zmodem_loopback.rs"
+
+[[test]]
+name = "zmodem_lrzsz"
+path = "test/zmodem_lrzsz.rs"
+
+[[test]]
+name = "ssh_zmodem"
+path = "test/ssh_zmodem.rs"
+
+[[test]]
+name = "rzsz_process"
+path = "test/rzsz_process.rs"
+
+[[test]]
+name = "openssh_lrzsz"
+path = "test/openssh_lrzsz.rs"
