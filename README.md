@@ -14,6 +14,8 @@ Rust 串列通訊與 SSH 終端助手。egui 提供完整操作介面，根目�
 
 Linux 補充：執行檔本身沒有圖示，而且 GNOME 的檔案管理員不會用雙擊執行程式。啟動器每次啟動時會讓根目錄的 `tty-rs.desktop` 指向目前的安裝位置（資料夾搬移後自動更正）。要加入應用程式選單，在終端機執行一次 `./tty-rs --install-desktop-entry`，它會寫入 `~/.local/share/applications/tty-rs.desktop`；`./tty-rs --remove-desktop-entry` 移除。安裝路徑含 `%` 時桌面項目無法啟動程式，會明確拒絕並記錄原因。
 
+如果 Linux 上啟動器要等二、三十秒才出現視窗：GTK 啟動時會透過 D-Bus 尋找桌面服務，在有 D-Bus 但沒有完整桌面工作階段的環境（遠端執行、精簡的視窗管理員、CI）裡，它會等到 25 秒逾時才繼續。這是環境的狀況，視窗出現後功能正常；一般桌面環境不會發生。
+
 啟動器在需要時啟動 `bin/serial-assistant-rust[.exe] --hidden`，開啟 WebView 監看視窗。點「開啟 egui 操作介面」即可操作串列埠。關閉啟動器時會要求它啟動的後端儲存設定並結束；已獨立啟動的後端不會被關閉。
 
 ```text

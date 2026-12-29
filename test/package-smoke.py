@@ -83,34 +83,19 @@ try:
     assert responses[-1]["result"]["structuredContent"]["program"] == "tty-rs"
     print("PASS: packaged stdio MCP bridge returns live app state")
     launcher = root / ("tty-rs.exe" if os.name == "nt" else "tty-rs.app/Contents/MacOS/tty-rs" if sys.platform == "darwin" else "tty-rs")
+    # GTK looks for desktop services over D-Bus when it starts. Where there is a
+    # session bus but no desktop session (CI), each lookup waits out D-Bus's
+    # 25-second timeout before the launcher goes on: measured at 31 seconds in all.
+    patience = 90 if sys.platform.startswith("linux") else 25
     try:
-        webview = subprocess.run([str(launcher), "--check-webview"], capture_output=True, env=environment, timeout=25)
+        webview = subprocess.run([str(launcher), "--check-webview"], capture_output=True, env=environment,
+                                 timeout=patience)
     except subprocess.TimeoutExpired as stuck:
-        # Say what the launcher reported before it stopped answering.
+        # Say how far the launcher came: in this mode it logs each stage it reaches.
         print("Launcher output:", (stuck.stderr or b"").decode(errors="replace"), file=sys.stderr)
         for log in sorted((root / "logs").glob("tty-rs_????????.log")):
             print(f"{log.name} (last lines):", *log.read_text(encoding="utf-8", errors="replace").splitlines()[-8:],
                   sep="\n  ", file=sys.stderr)
-        # Diagnosis only: where is it waiting, and does it get past that by itself?
-        started = time.monotonic()
-        stuck_again = subprocess.Popen([str(launcher), "--check-webview"], env=environment,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(10)
-        if stuck_again.poll() is None and sys.platform.startswith("linux"):
-            stack = subprocess.run(["sudo", "gdb", "-p", str(stuck_again.pid), "-batch", "-ex", "thread apply all bt 30"],
-                                   capture_output=True, timeout=120)
-            frames = [line for line in stack.stdout.decode(errors="replace").splitlines()
-                      if line.startswith(("Thread ", "#"))]
-            print("Call stacks after 10 seconds:", *frames[:120], sep="\n  ", file=sys.stderr)
-        try:
-            code = stuck_again.wait(timeout=90)
-            print(f"Left alone it ended with exit {code} after {time.monotonic() - started:.1f} seconds", file=sys.stderr)
-        except subprocess.TimeoutExpired:
-            stuck_again.kill()
-            print("Left alone it was still waiting after 100 seconds", file=sys.stderr)
-        for log in sorted((root / "logs").glob("tty-rs_????????.log")):
-            print(f"{log.name} (after the second attempt):",
-                  *log.read_text(encoding="utf-8", errors="replace").splitlines()[-12:], sep="\n  ", file=sys.stderr)
         raise
     assert webview.returncode == 0, webview.stderr.decode(errors="replace")
     print("PASS: native WebView engine loads the packaged dashboard")

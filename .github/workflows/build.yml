@@ -5,8 +5,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux is pinned: a binary built on a newer release needs that release's
-        # glibc, and the WebView check hangs under xvfb on the image after 24.04.
+        # Linux is pinned: a binary built on a newer release needs that release's glibc.
         os: [windows-latest, macos-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
@@ -16,7 +15,7 @@ jobs:
           components: rustfmt, clippy
       - name: Linux native libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk libxkbcommon-x11-0 openssh-server xvfb lrzsz gdb
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk libxkbcommon-x11-0 openssh-server xvfb lrzsz
       - run: cargo fmt --check
       - run: cargo test --locked --features webview
       - run: cargo clippy --locked --features webview --all-targets -- -D warnings
