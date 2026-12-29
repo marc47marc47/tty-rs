@@ -5,7 +5,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # Linux is pinned: a binary built on a newer release needs that release's
+        # glibc, and the WebView check hangs under xvfb on the image after 24.04.
+        os: [windows-latest, macos-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

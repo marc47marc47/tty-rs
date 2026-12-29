@@ -83,7 +83,15 @@ try:
     assert responses[-1]["result"]["structuredContent"]["program"] == "tty-rs"
     print("PASS: packaged stdio MCP bridge returns live app state")
     launcher = root / ("tty-rs.exe" if os.name == "nt" else "tty-rs.app/Contents/MacOS/tty-rs" if sys.platform == "darwin" else "tty-rs")
-    webview = subprocess.run([str(launcher), "--check-webview"], capture_output=True, env=environment, timeout=25)
+    try:
+        webview = subprocess.run([str(launcher), "--check-webview"], capture_output=True, env=environment, timeout=25)
+    except subprocess.TimeoutExpired as stuck:
+        # Say what the launcher reported before it stopped answering.
+        print("Launcher output:", (stuck.stderr or b"").decode(errors="replace"), file=sys.stderr)
+        for log in sorted((root / "logs").glob("tty-rs_????????.log")):
+            print(f"{log.name} (last lines):", *log.read_text(encoding="utf-8", errors="replace").splitlines()[-8:],
+                  sep="\n  ", file=sys.stderr)
+        raise
     assert webview.returncode == 0, webview.stderr.decode(errors="replace")
     print("PASS: native WebView engine loads the packaged dashboard")
     if sys.platform.startswith("linux"):
