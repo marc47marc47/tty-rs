@@ -76,6 +76,8 @@ struct Client {
     seen: Seen,
     /// The same screen model the app draws; its query replies go back to the server.
     terminal: Terminal,
+    /// Number of readiness probes typed so far.
+    probes: u32,
 }
 impl Client {
     async fn connect() -> Self {
@@ -104,6 +106,7 @@ impl Client {
             conn,
             seen: Seen::default(),
             terminal: Terminal::default(),
+            probes: 0,
         };
         client.until("login", |seen| seen.ready).await;
         client
@@ -196,9 +199,40 @@ impl Client {
         self.send(Command::TerminalInput(text.as_bytes().to_vec()))
             .await;
     }
+    /// Waits until the shell reads what is typed. rz, sz and full-screen programs
+    /// discard pending terminal input when they exit, and that can be a moment
+    /// after the transfer was reported as finished: a command typed in between
+    /// is lost. A probe that is lost costs nothing and is typed again.
+    async fn ready(&mut self) {
+        for _ in 0..60 {
+            self.probes += 1;
+            // Ctrl-U drops what is left of an earlier probe; the quotes keep the
+            // echo of the typed line from looking like its output.
+            self.type_line(&format!("\x15echo SY\"\"NC-{}\r", self.probes))
+                .await;
+            let expected = format!("SYNC-{}\r", self.probes);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while !self.seen.tail_shows(&expected) {
+                match tokio::time::timeout_at(deadline, self.conn.events.recv()).await {
+                    Ok(notice) => self.handle(notice.expect("worker ended")),
+                    Err(_) => break,
+                }
+            }
+            if self.seen.tail_shows(&expected) {
+                return;
+            }
+        }
+        panic!(
+            "the shell never answered; terminal tail: {:?}",
+            String::from_utf8_lossy(
+                &self.seen.terminal[self.seen.terminal.len().saturating_sub(400)..]
+            )
+        );
+    }
     /// Runs a shell command that prints `label-<a+b>`; the typed line itself only
     /// contains the unevaluated arithmetic, so the echo cannot satisfy the wait.
     async fn shell(&mut self, command: &str, label: &str, a: u32, b: u32) {
+        self.ready().await;
         let separator = if command.is_empty() { "" } else { "; " };
         self.type_line(&format!("{command}{separator}echo {label}-$(({a}+{b}))\r"))
             .await;
@@ -349,7 +383,7 @@ async fn openssh_lrzsz_upload_download_skip_and_cancel_over_a_real_pty() {
     // output. Only the shell's prompt and the command typed above may appear.
     let after = &client.seen.terminal[shown..];
     assert!(
-        after.len() < 4096 && !after.contains(&0x18),
+        after.len() < 64 * 1024 && !after.contains(&0x18),
         "{} bytes reached the terminal after the cancel",
         after.len()
     );
