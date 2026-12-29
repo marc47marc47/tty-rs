@@ -14,7 +14,7 @@ jobs:
           components: rustfmt, clippy
       - name: Linux native libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk openssh-server xvfb lrzsz
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk libxkbcommon-x11-0 openssh-server xvfb lrzsz
       - run: cargo fmt --check
       - run: cargo test --locked --features webview
       - run: cargo clippy --locked --features webview --all-targets -- -D warnings

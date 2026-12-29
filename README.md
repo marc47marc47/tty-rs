@@ -42,7 +42,7 @@ assets/icon.png             應用程式圖示
 Ubuntu 依賴：
 
 ```bash
-sudo apt-get install libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk
+sudo apt-get install libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config fonts-noto-cjk libxkbcommon-x11-0
 ```
 
 在目標作業系統執行（Windows 使用 Git Bash）：
