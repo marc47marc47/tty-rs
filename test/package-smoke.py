@@ -91,6 +91,17 @@ try:
         for log in sorted((root / "logs").glob("tty-rs_????????.log")):
             print(f"{log.name} (last lines):", *log.read_text(encoding="utf-8", errors="replace").splitlines()[-8:],
                   sep="\n  ", file=sys.stderr)
+        # Diagnosis only: does it answer when WebKit's GPU rendering paths are off?
+        software = dict(environment, WEBKIT_DISABLE_DMABUF_RENDERER="1", WEBKIT_DISABLE_COMPOSITING_MODE="1")
+        try:
+            again = subprocess.run([str(launcher), "--check-webview"], capture_output=True, env=software, timeout=25)
+            print("With WebKit GPU rendering disabled: exit", again.returncode,
+                  again.stderr.decode(errors="replace"), file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print("With WebKit GPU rendering disabled: still no answer", file=sys.stderr)
+        for log in sorted((root / "logs").glob("tty-rs_????????.log")):
+            print(f"{log.name} (after the second attempt):",
+                  *log.read_text(encoding="utf-8", errors="replace").splitlines()[-12:], sep="\n  ", file=sys.stderr)
         raise
     assert webview.returncode == 0, webview.stderr.decode(errors="replace")
     print("PASS: native WebView engine loads the packaged dashboard")

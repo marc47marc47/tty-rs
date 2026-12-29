@@ -119,13 +119,23 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     }
     let image = image::load_from_memory(include_bytes!("../assets/icon.png"))?.into_rgba8();
     let icon = Icon::from_rgba(image.clone().into_raw(), image.width(), image.height())?;
+    // In the deployment check each stage is logged, so a launcher that stops
+    // answering shows how far it came.
+    let stage = |name: &str| {
+        if smoke {
+            layout::log(&format!("WebView deployment check: {name}"));
+        }
+    };
+    stage("starting the window system");
     let event_loop = EventLoop::new();
+    stage("creating the window");
     let window = WindowBuilder::new()
         .with_visible(!smoke)
         .with_title("tty-rs · 即時監看")
         .with_inner_size(tao::dpi::LogicalSize::new(1180.0, 850.0))
         .with_window_icon(Some(icon))
         .build(&event_loop)?;
+    stage("creating the WebView");
     let base = format!("http://127.0.0.1:{port}");
     let allowed = format!("{base}/");
     let mut web_context = wry::WebContext::new(Some(layout::root().join("data/webview")));
@@ -149,9 +159,15 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         use wry::WebViewBuilderExtUnix;
         builder.build_gtk(window.default_vbox().ok_or("GTK container unavailable")?)?
     };
+    stage("entering the event loop");
     let launched = Instant::now();
+    let mut running = false;
     event_loop.run(move |event, _, flow| {
         let _ = &webview;
+        if smoke && !running {
+            running = true;
+            layout::log("WebView deployment check: event loop is running");
+        }
         *flow = ControlFlow::Wait;
         if smoke {
             *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100));
